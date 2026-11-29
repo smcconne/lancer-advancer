@@ -34,7 +34,7 @@ Client -> server actions are `roll_dice`, `stage_move` (`piece`, `die_index`), `
 ## Main execution flow
 
 1. **Lobby:** `lobby.html` loads only `lobby.js`. The script gets/creates `localStorage["la_token"]`, opens `/ws/lobby/`, and renders waiting rooms oldest first.
-2. **Create:** Host click POSTs the token to `/host`. `GameStore.create_room` generates a URL-safe id; the browser navigates to that room.
+2. **Create:** Host click POSTs the token to `/host`. `GameStore.create_room` generates a short upper-case room code (5 characters, no look-alike glyphs); the browser navigates to `/<room_id>`. Codes are canonicalised to upper case on the way in, so a hand-typed lower-case code still finds the room and the same channel group.
 3. **Seat:** The room page reuses `la_token`. The first token becomes host and receives a private waiting state. A second distinct token fills the guest seat, changes the room to `playing`, randomly selects the first turn, updates the lobby, and broadcasts state to both players. Matching tokens reconnect to their existing roles.
 4. **Play:** `game.js` sends an intent through `net.js`. `GameConsumer.receive` delegates to a `GameStore` method; accepted mutations advance `state_version` and broadcast `GameStore.state_dict(room)`. Rejected/illegal intents produce no broadcast.
 5. **Render:** `net.js` rejects stale versions, derives move/fight overlays, sequences dice/hop/joust animations, then stores the canonical state and calls `game.js`/`render.js`/`dice.js` to redraw controls and canvas. The browser does not commit authoritative moves itself.
@@ -54,7 +54,7 @@ Client -> server actions are `roll_dice`, `stage_move` (`piece`, `die_index`), `
 | `config/__init__.py` | Empty package marker. |
 | `game/apps.py` | Django app configuration. |
 | `game/game_logic.py` | Framework-independent board geometry, loop/promotion rules, projected staging collisions, fight detection/knockback, and random dice helpers. It has no Django/Channels or room mutation dependencies. |
-| `game/store.py` | `Room` and `AttachResult` dataclasses, process-wide `GameStore` singleton, room/seat lifecycle, all turn/fight mutations, and `state_dict` wire serialization. A non-async `threading.Lock` protects short mutations shared by HTTP threads and the ASGI event loop. |
+| `game/store.py` | `Room` and `AttachResult` dataclasses, process-wide `GameStore` singleton, room/seat lifecycle, room-code generation/normalisation, all turn/fight mutations, and `state_dict` wire serialization. A non-async `threading.Lock` protects short mutations shared by HTTP threads and the ASGI event loop. |
 | `game/consumers.py` | Socket lifecycle, token validation, action dispatch, channel-group fan-out, heartbeat tasks, and game-over messages. It does not implement board geometry. |
 | `game/routing.py` | Lobby and room WebSocket URL patterns. |
 | `game/views.py` | Lobby/game rendering and room creation; imports the lobby group name from consumers for announcements. |

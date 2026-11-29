@@ -8,7 +8,7 @@ from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
 
 from .consumers import LOBBY_GROUP
-from .store import store
+from .store import normalize_room_id, store
 from .version import current_build_id
 
 
@@ -44,6 +44,9 @@ def host(request):
 def game(request, room_id: str):
     """Render the game board. Validity of the room is resolved over the
     WebSocket connection, so unknown ids still render and then show an error."""
+    # Canonicalise the code so both the page and its WebSocket use the same
+    # room id, no matter how the player typed it.
+    room_id = normalize_room_id(room_id)
     return render(
         request,
         "game/game.html",

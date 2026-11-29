@@ -21,7 +21,7 @@ from urllib.parse import parse_qs
 from channels.generic.websocket import AsyncWebsocketConsumer
 from django.conf import settings
 
-from .store import store
+from .store import normalize_room_id, store
 from .version import current_build_id
 
 LOBBY_GROUP = "lobby"
@@ -97,7 +97,9 @@ class GameConsumer(AsyncWebsocketConsumer):
     """Drives a single room: seating, turns, resignation."""
 
     async def connect(self):
-        self.room_id = self.scope["url_route"]["kwargs"]["room_id"]
+        # Canonical code: both players must land in the same channel group even
+        # if one of them typed the room id in lower case.
+        self.room_id = normalize_room_id(self.scope["url_route"]["kwargs"]["room_id"])
         self.group = f"room_{self.room_id}"
         self.role = None
 

@@ -628,6 +628,23 @@ class GameConsumerTests(IsolatedAsyncioTestCase):
         self.assertEqual(err["message"], "missing token")
         await comm.disconnect()
 
+    async def test_room_id_is_case_insensitive(self):
+        # Both players must reach the same room (and the same channel group)
+        # even when one of them types the code in lower case.
+        room = store.create_room("host-token")
+        host = await self._connect(room.id.lower(), "host-token")
+        self.assertEqual((await recv_until(host, "welcome"))["role"], "host")
+        await recv_until(host, "state")
+
+        guest = await self._connect(room.id.lower(), "guest-token")
+        self.assertEqual((await recv_until(guest, "welcome"))["role"], "guest")
+        playing = await recv_until(guest, "state")
+        self.assertEqual(playing["status"], "playing")
+        await recv_until(host, "state")
+
+        await host.disconnect()
+        await guest.disconnect()
+
 
 class LobbyConsumerTests(IsolatedAsyncioTestCase):
     def setUp(self):

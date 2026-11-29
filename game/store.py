@@ -24,6 +24,21 @@ PHASE_ROLL = "roll"  # active player can roll the die
 PHASE_SELECT = "select"  # active player must choose a piece to move
 PHASE_FIGHT = "fight"  # queued center-row fights are being resolved
 
+# Room ids are short codes players can read out loud or retype from a chat
+# message. The alphabet drops look-alike characters (I/1, O/0) so a mistyped
+# character is obvious, and the length keeps the guessing space large.
+ROOM_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+ROOM_ID_LENGTH = 5
+
+
+def normalize_room_id(room_id: str) -> str:
+    """Canonical form of a room id.
+
+    Codes are generated in upper case, but players type them by hand, so
+    every lookup accepts any casing and surrounding whitespace.
+    """
+    return (room_id or "").strip().upper()
+
 
 @dataclass
 class Room:
@@ -95,7 +110,7 @@ class GameStore:
             return room
 
     def get(self, room_id: str) -> Room | None:
-        return self._rooms.get(room_id)
+        return self._rooms.get(normalize_room_id(room_id))
 
     def waiting_rooms(self) -> list[dict]:
         """Rooms still looking for an opponent, oldest first (for the lobby)."""
@@ -113,7 +128,7 @@ class GameStore:
         """Resolve a connecting player's role, assigning the guest seat and
         starting the game (with a random first turn) on a fresh join."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if room is None:
                 return AttachResult(None, None)
             if token == room.host_token:
@@ -133,7 +148,7 @@ class GameStore:
         """Clean up an abandoned, still-empty room. Returns True if the lobby
         list changed (so the caller can rebroadcast it)."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if room is None:
                 return False
             if (
@@ -141,7 +156,7 @@ class GameStore:
                 and room.status == WAITING
                 and room.guest_token is None
             ):
-                del self._rooms[room_id]
+                del self._rooms[room.id]
                 return True
         return False
 
@@ -153,7 +168,7 @@ class GameStore:
         either drag dice onto pieces or press Pass.
         """
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if (
                 room is None
                 or room.status != PLAYING
@@ -189,7 +204,7 @@ class GameStore:
     ) -> Room | None:
         """Assign a die to a piece without committing the move yet."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if (
                 room is None
                 or room.status != PLAYING
@@ -220,7 +235,7 @@ class GameStore:
     def unstage_move(self, room_id: str, role: str, piece: int) -> Room | None:
         """Drag a die back off a piece; auto-clear any move it now invalidates."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if (
                 room is None
                 or room.status != PLAYING
@@ -243,7 +258,7 @@ class GameStore:
     def confirm_moves(self, room_id: str, role: str) -> Room | None:
         """Commit every staged move at once and pass the turn."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if (
                 room is None
                 or room.status != PLAYING
@@ -352,7 +367,7 @@ class GameStore:
     def pass_turn(self, room_id: str, role: str) -> Room | None:
         """Forfeit any unused dice and hand the turn to the opponent."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if (
                 room is None
                 or room.status != PLAYING
@@ -456,7 +471,7 @@ class GameStore:
         When both sides have rolled, resolves the fight immediately.
         """
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if (
                 room is None
                 or room.status != PLAYING
@@ -570,7 +585,7 @@ class GameStore:
     def resign(self, room_id: str, role: str) -> Room | None:
         """End the game; the opponent of ``role`` wins."""
         with self._lock:
-            room = self._rooms.get(room_id)
+            room = self._rooms.get(normalize_room_id(room_id))
             if room is None or room.status == OVER:
                 return None
             room.status = OVER
@@ -768,7 +783,9 @@ class GameStore:
     # -- internals ---------------------------------------------------------
     def _new_id(self) -> str:
         while True:
-            room_id = secrets.token_urlsafe(6)
+            room_id = "".join(
+                secrets.choice(ROOM_ID_ALPHABET) for _ in range(ROOM_ID_LENGTH)
+            )
             if room_id not in self._rooms:
                 return room_id
 
