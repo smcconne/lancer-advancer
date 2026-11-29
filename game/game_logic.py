@@ -269,6 +269,75 @@ def detect_fights(
     return fights
 
 
+def apply_staged(
+    indices: list[int], dice: list[int], staged: dict[int, int]
+) -> tuple[list[int], list[dict]]:
+    """Project a staged die assignment onto the mover's piece indices.
+
+    ``staged`` maps a piece slot to the index of the die assigned to it.
+    Returns ``(new_indices, moves)``: ``new_indices`` is a copy of
+    ``indices`` with every staged piece advanced by its die (unstaged pieces
+    stay put), and ``moves`` lists the staged moves in staging order with
+    their step count, start and end loop index, and whether the move crosses
+    the promotion threshold.
+
+    The input list is never mutated, so the same room state can be projected
+    repeatedly (for a preview) before it is committed.
+    """
+    new_indices = list(indices)
+    moves: list[dict] = []
+    for piece, die_index in staged.items():
+        steps = dice[die_index]
+        from_idx = new_indices[piece]
+        to_idx = advance(from_idx, steps)
+        new_indices[piece] = to_idx
+        moves.append(
+            {
+                "piece": piece,
+                "die_index": die_index,
+                "steps": steps,
+                "from_idx": from_idx,
+                "to_idx": to_idx,
+                "promotes": crosses_promotion(from_idx, steps),
+            }
+        )
+    return new_indices, moves
+
+
+def project_fights(
+    mover_role: str,
+    new_indices: list[int],
+    opponent_indices: list[int],
+    moves: list[dict],
+    promoted: list[bool],
+) -> dict:
+    """Describe the fights a set of projected moves would cause.
+
+    Only moved pieces can start a fight, and only against an opponent piece
+    sitting on the cell across the centre line. When the projected moves
+    promote every remaining piece the game ends immediately, so no fight is
+    fought at all.
+
+    Returns ``{"fights": [...], "promoted": [...], "wins": bool}`` where
+    ``promoted`` is the mover's promotion flags after the moves.
+    """
+    promoted_after = list(promoted)
+    for move in moves:
+        if move["promotes"]:
+            promoted_after[move["piece"]] = True
+
+    if all(promoted_after):
+        return {"fights": [], "promoted": promoted_after, "wins": True}
+
+    fights = detect_fights(
+        mover_role,
+        new_indices,
+        opponent_indices,
+        [move["piece"] for move in moves],
+    )
+    return {"fights": fights, "promoted": promoted_after, "wins": False}
+
+
 def fight_landing_index(local_col: int) -> int:
     """Loop index for local outer row cell (3, local_col)."""
     if local_col < 0 or local_col >= COLS:

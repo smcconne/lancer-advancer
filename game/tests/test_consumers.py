@@ -604,6 +604,98 @@ class GameConsumerTests(IsolatedAsyncioTestCase):
         await host.disconnect()
         await guest.disconnect()
 
+    async def test_imminent_fights_preview_matches_the_real_fight(self):
+        room, host, guest, playing = await self._start_game()
+        mover = playing["turn"]
+        comm = host if mover == "host" else guest
+        defender_role = "guest" if mover == "host" else "host"
+
+        state = store.get(room.id)
+        mover_setup = [11, 3, 7, 9]
+        defender_setup = [6, 8, 9, 10]
+        if mover == "host":
+            state.host_indices = mover_setup[:]
+            state.guest_indices = defender_setup[:]
+        else:
+            state.guest_indices = mover_setup[:]
+            state.host_indices = defender_setup[:]
+
+        with patch("game.game_logic.roll_dice", return_value=[2, 1]):
+            await comm.send_json_to({"action": "roll_dice"})
+            rolled = await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        # Nothing is staged yet, so no fight is imminent.
+        self.assertEqual(rolled["imminent_fights"], [])
+
+        # Staging the fighting move previews the fight that will start.
+        await comm.send_json_to({"action": "stage_move", "piece": 0, "die_index": 0})
+        staged = await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(len(staged["imminent_fights"]), 1)
+        preview = staged["imminent_fights"][0]
+        self.assertEqual(preview["attacker_role"], mover)
+        self.assertEqual(preview["defender_role"], defender_role)
+        preview_column = preview["column"]
+
+        # Unstaging removes the preview again.
+        await comm.send_json_to({"action": "unstage_move", "piece": 0})
+        unstaged = await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(unstaged["imminent_fights"], [])
+
+        # Restage it and commit: the previewed column is the one that fights.
+        await comm.send_json_to({"action": "stage_move", "piece": 0, "die_index": 0})
+        await recv_until(host, "state")
+        await recv_until(guest, "state")
+        # The second die goes to a piece that cannot start a fight.
+        await comm.send_json_to({"action": "stage_move", "piece": 1, "die_index": 1})
+        both = await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(len(both["imminent_fights"]), 1)
+        self.assertEqual(both["imminent_fights"][0]["column"], preview_column)
+
+        await comm.send_json_to({"action": "confirm_moves"})
+        fight_state = await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(fight_state["phase"], "fight")
+        self.assertEqual(fight_state["fight"]["column"], preview_column)
+
+        # The preview is gone once the fight phase starts.
+        self.assertEqual(fight_state["imminent_fights"], [])
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_imminent_fights_are_empty_outside_the_select_phase(self):
+        _, host, guest, playing = await self._start_game()
+        self.assertEqual(playing["imminent_fights"], [])
+
+        comm = host if playing["turn"] == "host" else guest
+        with patch("game.game_logic.roll_dice", return_value=[4, 2]):
+            await comm.send_json_to({"action": "roll_dice"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        # Both dice are staged on pieces that stay on their own back row, so
+        # no fight is imminent.
+        await comm.send_json_to({"action": "stage_move", "piece": 0, "die_index": 0})
+        await recv_until(host, "state")
+        await recv_until(guest, "state")
+        await comm.send_json_to({"action": "stage_move", "piece": 3, "die_index": 1})
+        staged = await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(staged["imminent_fights"], [])
+
+        await comm.send_json_to({"action": "confirm_moves"})
+        confirmed = await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(confirmed["phase"], "roll")
+        self.assertEqual(confirmed["imminent_fights"], [])
+
+        await host.disconnect()
+        await guest.disconnect()
+
     async def test_unknown_room_is_rejected(self):
         comm = await self._connect("does-not-exist", "tok")
         err = await recv_until(comm, "error")

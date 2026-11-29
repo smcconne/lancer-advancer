@@ -9,6 +9,9 @@ __pycache__/
 venv/
 env/
 
+# Local dev server runtime state (scripts/dev.sh)
+.run/
+
 # Django
 db.sqlite3
 /staticfiles/

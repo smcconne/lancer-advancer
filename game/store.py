@@ -278,24 +278,36 @@ class GameStore:
             ):
                 return None
 
+            opponent = gl.GUEST if role == gl.HOST else gl.HOST
+            promoted = self._promoted_for_role(room, role)
+            # Project the staged moves once; the same projection drives the
+            # committed result and the "imminent fight" preview.
+            new_indices, moves = gl.apply_staged(
+                indices, room.pending_dice, room.staged
+            )
+            projection = gl.project_fights(
+                role,
+                new_indices,
+                self._indices_for_role(room, opponent),
+                moves,
+                promoted,
+            )
+            promoted = projection["promoted"]
+
             last_piece = None
             last_die = None
             last_move_from = None
             last_path: list[list[int]] = []
-            promoted = self._promoted_for_role(room, role)
-            moves = list(room.staged.items())  # insertion order: first .. last
             first_move_from = None
             first_path: list[list[int]] = []
-            for piece, die_index in moves:
-                steps = room.pending_dice[die_index]
-                from_idx = indices[piece]
+            for move in moves:  # insertion order: first .. last
+                piece = move["piece"]
+                steps = move["steps"]
+                from_idx = move["from_idx"]
                 from_r, from_c = gl.canonical_position(role, from_idx)
                 path_cells = [
                     [r, c] for (r, c) in gl.loop_path(role, from_idx, steps)
                 ]
-                if gl.crosses_promotion(indices[piece], steps):
-                    promoted[piece] = True
-                indices[piece] = gl.advance(indices[piece], steps)
                 if first_move_from is None:
                     first_move_from = [from_r, from_c]
                     first_path = path_cells
@@ -304,10 +316,14 @@ class GameStore:
                 last_piece = piece
                 last_die = steps
 
+            # Commit the projected positions to the room.
+            indices[:] = new_indices
+            self._promoted_for_role(room, role)[:] = promoted
+
             if len(moves) >= 2:
-                first_piece, first_die_index = moves[0]
-                room.first_moved_piece = first_piece
-                room.first_roll = room.pending_dice[first_die_index]
+                first_move = moves[0]
+                room.first_moved_piece = first_move["piece"]
+                room.first_roll = first_move["steps"]
                 room.first_move_from = first_move_from
                 room.first_path = first_path
             else:
@@ -326,7 +342,7 @@ class GameStore:
             room.no_legal_move = False
             room.fight_result = None
             room.previous_fight_result = None
-            if all(promoted):
+            if projection["wins"]:
                 room.status = OVER
                 room.winner = role
                 room.turn = None
@@ -335,13 +351,7 @@ class GameStore:
                 room.fight_attacker_dice = None
                 room.fight_defender_dice = None
             else:
-                opponent = gl.GUEST if role == gl.HOST else gl.HOST
-                fights = gl.detect_fights(
-                    role,
-                    indices,
-                    self._indices_for_role(room, opponent),
-                    [piece for piece, _ in moves],
-                )
+                fights = projection["fights"]
                 if fights:
                     room.phase = PHASE_FIGHT
                     room.turn = role
@@ -384,31 +394,41 @@ class GameStore:
                 indices, room.pending_dice, room.staged
             ):
                 return None
-            # Apply whatever was staged before passing.
+            # Apply whatever was staged before passing. The same projection
+            # drives the committed result and the "imminent fight" preview.
+            opponent = gl.GUEST if role == gl.HOST else gl.HOST
             promoted = self._promoted_for_role(room, role)
-            moves = list(room.staged.items())
+            new_indices, moves = gl.apply_staged(
+                indices, room.pending_dice, room.staged
+            )
+            projection = gl.project_fights(
+                role,
+                new_indices,
+                self._indices_for_role(room, opponent),
+                moves,
+                promoted,
+            )
+            promoted = projection["promoted"]
             last_move_from = None
             last_path: list[list[int]] = []
-            for piece, die_index in moves:
-                steps = room.pending_dice[die_index]
-                from_idx = indices[piece]
+            for move in moves:
+                from_idx = move["from_idx"]
                 from_r, from_c = gl.canonical_position(role, from_idx)
-                path_cells = [
-                    [r, c] for (r, c) in gl.loop_path(role, from_idx, steps)
-                ]
-                if gl.crosses_promotion(indices[piece], steps):
-                    promoted[piece] = True
-                indices[piece] = gl.advance(indices[piece], steps)
                 last_move_from = [from_r, from_c]
-                last_path = path_cells
+                last_path = [
+                    [r, c] for (r, c) in gl.loop_path(role, from_idx, move["steps"])
+                ]
+            # Commit the projected positions to the room.
+            indices[:] = new_indices
+            self._promoted_for_role(room, role)[:] = promoted
             room.last_mover = role
             # Passing with exactly one staged move means the other die was
             # unplayable. Surface that move so both clients keep showing its
             # arrow until the next roll.
             if len(moves) == 1:
-                piece, die_index = moves[0]
-                room.last_moved_piece = piece
-                room.last_roll = room.pending_dice[die_index]
+                move = moves[0]
+                room.last_moved_piece = move["piece"]
+                room.last_roll = move["steps"]
                 room.last_move_from = last_move_from
                 room.last_path = last_path
             else:
@@ -424,7 +444,7 @@ class GameStore:
             room.staged = {}
             room.fight_result = None
             room.previous_fight_result = None
-            if all(promoted):
+            if projection["wins"]:
                 room.status = OVER
                 room.winner = role
                 room.turn = None
@@ -434,13 +454,7 @@ class GameStore:
                 room.fight_attacker_dice = None
                 room.fight_defender_dice = None
             else:
-                opponent = gl.GUEST if role == gl.HOST else gl.HOST
-                fights = gl.detect_fights(
-                    role,
-                    indices,
-                    self._indices_for_role(room, opponent),
-                    [piece for piece, _ in moves],
-                )
+                fights = projection["fights"]
                 if fights:
                     room.phase = PHASE_FIGHT
                     room.turn = role
@@ -634,6 +648,9 @@ class GameStore:
         can_pass = False
         can_fight_roll = {gl.HOST: False, gl.GUEST: False}
         fight_payload = None
+        # Fights the currently staged dice assignment would start. The client
+        # draws a preview emblem for these while the dice are being assigned.
+        imminent_fights: list[dict] = []
         if (
             room.status == PLAYING
             and room.phase == PHASE_SELECT
@@ -643,6 +660,26 @@ class GameStore:
             turn_indices = (
                 room.host_indices if room.turn == gl.HOST else room.guest_indices
             )
+            opponent = gl.GUEST if room.turn == gl.HOST else gl.HOST
+            # Project the staged assignment exactly as committing it would.
+            projected_indices, projected_moves = gl.apply_staged(
+                turn_indices, dice, room.staged
+            )
+            projection = gl.project_fights(
+                room.turn,
+                projected_indices,
+                GameStore._indices_for_role(room, opponent),
+                projected_moves,
+                GameStore._promoted_for_role(room, room.turn),
+            )
+            imminent_fights = [
+                {
+                    "attacker_role": room.turn,
+                    "defender_role": opponent,
+                    **fight,
+                }
+                for fight in projection["fights"]
+            ]
             for piece, idx in enumerate(turn_indices):
                 # Evaluate legality as if any die already on this piece were
                 # removed first, so a die dropped onto a pending one can
@@ -761,6 +798,7 @@ class GameStore:
             "fight": fight_payload,
             "fight_result": room.fight_result,
             "previous_fight_result": room.previous_fight_result,
+            "imminent_fights": imminent_fights,
             "can_fight_roll": can_fight_roll,
             "disks": {
                 "host": host_disks,

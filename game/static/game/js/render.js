@@ -472,6 +472,45 @@
       ctx.restore();
     }
 
+    // Draw one fight emblem centred on the boundary between the two rows
+    // that meet in the given column. The size is fixed: every emblem uses
+    // the same scale so pending, resolved and preview emblems match.
+    function drawFightEmblem(source, ready, column, opts) {
+      if (!ready || !source || !source.naturalWidth) return;
+      if (!Number.isInteger(column)) return;
+      const options = opts || {};
+
+      const cells = [[1, column], [2, column]];
+      const topCenter = cellCenter(cells[0]);
+      const bottomCenter = cellCenter(cells[1]);
+      const midX = (topCenter.x + bottomCenter.x) / 2;
+      const midY = (topCenter.y + bottomCenter.y) / 2;
+
+      const sourceW = source.naturalWidth;
+      const sourceH = source.naturalHeight;
+      const aspect = sourceW / Math.max(1, sourceH);
+      const drawH = CELL * 0.6;
+      const drawW = drawH * aspect * 1.2;
+
+      ctx.save();
+      ctx.globalAlpha =
+        typeof options.alpha === "number" ? options.alpha : 1;
+      if (options.rotate) {
+        ctx.translate(midX, midY - CELL * 0.005);
+        ctx.rotate(Math.PI);
+        ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
+      } else {
+        ctx.drawImage(
+          source,
+          midX - drawW / 2,
+          midY - drawH / 2 - CELL * 0.005,
+          drawW,
+          drawH
+        );
+      }
+      ctx.restore();
+    }
+
     function drawFightHighlight() {
       if (!st.lastState) return;
       const fight = st.lastState.fight;
@@ -490,47 +529,17 @@
       // Previous fight's clash (shown alongside the current/pending fight).
       const prevResult = st.lastState.previous_fight_result || null;
       if (prevResult && Number.isInteger(prevResult.column)) {
-        const prevCells = [[1, prevResult.column], [2, prevResult.column]];
-        const prevTop = cellCenter(prevCells[0]);
-        const prevBot = cellCenter(prevCells[1]);
-        const prevMidX = (prevTop.x + prevBot.x) / 2;
-        const prevMidY = (prevTop.y + prevBot.y) / 2;
-        if (assets.clashReady && assets.clashImg && assets.clashImg.naturalWidth) {
-          const srcW = assets.clashImg.naturalWidth;
-          const srcH = assets.clashImg.naturalHeight;
-          const aspect = srcW / Math.max(1, srcH);
-          const drawH = CELL * 0.6;
-          const drawW = drawH * aspect * 1.2;
-          const rotated =
-            (st.myRole === "host" || st.myRole === "guest") &&
-            prevResult.winner !== st.myRole;
-          ctx.save();
-          ctx.globalAlpha = 1;
-          if (rotated) {
-            ctx.translate(prevMidX, prevMidY - CELL * 0.005);
-            ctx.rotate(Math.PI);
-            ctx.drawImage(assets.clashImg, -drawW / 2, -drawH / 2, drawW, drawH);
-          } else {
-            ctx.drawImage(
-              assets.clashImg,
-              prevMidX - drawW / 2,
-              prevMidY - drawH / 2 - CELL * 0.005,
-              drawW,
-              drawH
-            );
-          }
-          ctx.restore();
-        }
+        const rotated =
+          (st.myRole === "host" || st.myRole === "guest") &&
+          prevResult.winner !== st.myRole;
+        drawFightEmblem(assets.clashImg, assets.clashReady, prevResult.column, {
+          rotate: rotated,
+        });
       }
 
       if (!hasResolved && !hasPending) return;
 
       const column = hasResolved ? result.column : fight.column;
-      const cells = [[1, column], [2, column]];
-      const topCenter = cellCenter(cells[0]);
-      const bottomCenter = cellCenter(cells[1]);
-      const midX = (topCenter.x + bottomCenter.x) / 2;
-      const midY = (topCenter.y + bottomCenter.y) / 2;
 
       const inFightMotion =
         movingEntries().length > 0 &&
@@ -539,33 +548,33 @@
       const showClash = (!hasPending && hasResolved) || (hasPending && inFightMotion && !!result);
       const source = showClash ? assets.clashImg : assets.lanceBattleImg;
       const ready = showClash ? assets.clashReady : assets.lanceBattleReady;
-      if (ready && source && source.naturalWidth) {
-        const sourceW = source.naturalWidth;
-        const sourceH = source.naturalHeight;
-        const aspect = sourceW / Math.max(1, sourceH);
-        const drawH = CELL * 0.6;
-        const drawW = drawH * aspect * 1.2;
-        const rotateForOpponentWin =
-          showClash &&
-          !!result &&
-          (st.myRole === "host" || st.myRole === "guest") &&
-          result.winner !== st.myRole;
-        ctx.save();
-        ctx.globalAlpha = 1;
-        if (rotateForOpponentWin) {
-          ctx.translate(midX, midY - CELL * 0.005);
-          ctx.rotate(Math.PI);
-          ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
-        } else {
-          ctx.drawImage(
-            source,
-            midX - drawW / 2,
-            midY - drawH / 2 - CELL * 0.005,
-            drawW,
-            drawH
-          );
-        }
-        ctx.restore();
+      const rotateForOpponentWin =
+        showClash &&
+        !!result &&
+        (st.myRole === "host" || st.myRole === "guest") &&
+        result.winner !== st.myRole;
+      drawFightEmblem(source, ready, column, {
+        rotate: rotateForOpponentWin,
+      });
+    }
+
+    // Preview of the fights the staged dice assignment would start. Drawn
+    // with the pending-fight emblem at reduced opacity so it reads as a
+    // warning rather than an active fight.
+    function drawImminentFightEmblems() {
+      if (!st.lastState) return;
+      if (st.lastState.phase !== "select") return;
+      const fights = st.lastState.imminent_fights;
+      if (!Array.isArray(fights) || fights.length === 0) return;
+      for (let i = 0; i < fights.length; i++) {
+        const fight = fights[i];
+        if (!fight) continue;
+        drawFightEmblem(
+          assets.lanceBattleImg,
+          assets.lanceBattleReady,
+          fight.column,
+          { alpha: 0.6 }
+        );
       }
     }
 
@@ -1048,6 +1057,7 @@
       drawHelmetBackground();
       drawCheckBackground();
       drawFightHighlight();
+      drawImminentFightEmblems();
 
       const arrowOverlay = currentArrowOverlay();
       const staged = stagedArrowOverlays();
@@ -1171,6 +1181,7 @@
       drawTrackDie: drawTrackDie,
       drawIllegalX: drawIllegalX,
       drawFightHighlight: drawFightHighlight,
+      drawImminentFightEmblems: drawImminentFightEmblems,
       drawResolvedFightRollOverlays: drawResolvedFightRollOverlays,
       drawDisk: drawDisk,
       isPieceSelected: isPieceSelected,

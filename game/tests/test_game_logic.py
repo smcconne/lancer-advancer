@@ -199,6 +199,118 @@ class GameLogicTests(SimpleTestCase):
         )
         self.assertEqual(fights, [])
 
+    def test_apply_staged_advances_only_staged_pieces(self):
+        indices = [7, 8, 9, 10]
+        dice = [2, 4]
+        new_indices, moves = gl.apply_staged(indices, dice, {3: 0})
+        # Only the staged piece moves; the others stay put.
+        self.assertEqual(new_indices, [7, 8, 9, 0])
+        # The input list is never mutated.
+        self.assertEqual(indices, [7, 8, 9, 10])
+        self.assertEqual(len(moves), 1)
+        move = moves[0]
+        self.assertEqual(move["piece"], 3)
+        self.assertEqual(move["die_index"], 0)
+        self.assertEqual(move["steps"], 2)
+        self.assertEqual(move["from_idx"], 10)
+        self.assertEqual(move["to_idx"], 0)
+        self.assertFalse(move["promotes"])
+
+    def test_apply_staged_keeps_staging_order(self):
+        indices = [7, 8, 9, 10]
+        dice = [1, 2]
+        new_indices, moves = gl.apply_staged(indices, dice, {2: 1, 0: 0})
+        self.assertEqual([move["piece"] for move in moves], [2, 0])
+        self.assertEqual(new_indices, [8, 8, 11, 10])
+
+    def test_apply_staged_flags_promotion(self):
+        indices = [6, 8, 9, 10]
+        dice = [1, 2]
+        _, moves = gl.apply_staged(indices, dice, {0: 0})
+        self.assertTrue(moves[0]["promotes"])
+
+    def test_project_fights_detects_imminent_fight(self):
+        # Host piece 0 on index 1 sits on (2, 5); guest piece 0 on index 6 sits
+        # on the cell across, (1, 5).
+        projection = gl.project_fights(
+            gl.HOST,
+            [1, 8, 9, 10],
+            [6, 8, 9, 10],
+            [{"piece": 0, "promotes": False}],
+            [False] * 4,
+        )
+        self.assertFalse(projection["wins"])
+        self.assertEqual(
+            projection["fights"],
+            [{"attacker_piece": 0, "defender_piece": 0, "column": 5}],
+        )
+
+    def test_project_fights_ignores_unmoved_pieces(self):
+        # The opponent is across the centre line, but no piece moved.
+        projection = gl.project_fights(
+            gl.HOST,
+            [1, 8, 9, 10],
+            [6, 8, 9, 10],
+            [],
+            [False] * 4,
+        )
+        self.assertEqual(projection["fights"], [])
+
+    def test_project_fights_needs_the_piece_to_reach_the_centre(self):
+        # The attacker is still on its own back row, so no fight starts.
+        projection = gl.project_fights(
+            gl.HOST,
+            [0, 8, 9, 10],
+            [6, 8, 9, 10],
+            [{"piece": 0, "promotes": False}],
+            [False] * 4,
+        )
+        self.assertEqual(projection["fights"], [])
+
+    def test_project_fights_can_start_two_fights(self):
+        # Host piece 0 ends on (2, 4) and piece 1 on (2, 5); the guest holds
+        # the matching pieces on (1, 4) and (1, 5).
+        projection = gl.project_fights(
+            gl.HOST,
+            [2, 1, 9, 10],
+            [6, 5, 9, 10],
+            [
+                {"piece": 0, "promotes": False},
+                {"piece": 1, "promotes": False},
+            ],
+            [False] * 4,
+        )
+        self.assertEqual(
+            projection["fights"],
+            [
+                {"attacker_piece": 0, "defender_piece": 1, "column": 4},
+                {"attacker_piece": 1, "defender_piece": 0, "column": 5},
+            ],
+        )
+
+    def test_project_fights_wins_take_priority_over_fights(self):
+        # Promoting the last piece ends the game, so no fight is fought.
+        projection = gl.project_fights(
+            gl.HOST,
+            [1, 8, 9, 10],
+            [6, 8, 9, 10],
+            [{"piece": 0, "promotes": True}],
+            [False, True, True, True],
+        )
+        self.assertTrue(projection["wins"])
+        self.assertEqual(projection["fights"], [])
+        self.assertEqual(projection["promoted"], [True, True, True, True])
+
+    def test_project_fights_keeps_promoted_flags_in_sync(self):
+        projection = gl.project_fights(
+            gl.HOST,
+            [1, 8, 9, 10],
+            [6, 8, 9, 10],
+            [{"piece": 0, "promotes": True}],
+            [False] * 4,
+        )
+        self.assertEqual(projection["promoted"], [True, False, False, False])
+
     def test_apply_knockback_backward_push(self):
         # Landing on 9 pushes 9->8 and 8->7 (7 is free).
         indices = [0, 8, 9, 10]
