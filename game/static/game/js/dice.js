@@ -32,7 +32,13 @@
       const classes = DIE_DOT_CLASSES[roll];
       if (!classes) {
         el.classList.add("hidden");
-        el.classList.remove("die--red", "die--blue", "die--staged", "die--draggable");
+        el.classList.remove(
+          "die--red",
+          "die--blue",
+          "die--staged",
+          "die--draggable",
+          "die--armed"
+        );
         el.setAttribute("aria-hidden", "true");
         el.replaceChildren();
         return;
@@ -180,8 +186,17 @@
         el.classList.toggle("die--staged", assigned);
         const mine = st.lastState.turn === st.myRole && !st.inputLocked;
         el.classList.toggle("die--draggable", mine);
+        el.classList.toggle("die--armed", i === st.armedDieIndex);
         el.dataset.dieIndex = String(i);
       }
+    }
+
+    // Mark the die that is currently picked up so it stands out in the tray.
+    function setArmedDie(dieIndex) {
+      diceEls.forEach(function (el, i) {
+        if (!el) return;
+        el.classList.toggle("die--armed", i === dieIndex);
+      });
     }
 
     function setTurnRollIndicator() {
@@ -480,6 +495,7 @@
       hideDieFace: hideDieFace,
       hideTurnRollIndicator: hideTurnRollIndicator,
       renderDice: renderDice,
+      setArmedDie: setArmedDie,
       setTurnRollIndicator: setTurnRollIndicator,
       stopRollCycle: stopRollCycle,
       startRollCycle: startRollCycle,

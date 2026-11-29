@@ -9,7 +9,7 @@
       red: "#dc2626",
       blue: "#2563eb",
       promotedRed: "#eda324",
-      promotedBlue: "#6e22b6",
+      promotedBlue: "#a000ff",
       grid: "rgba(255, 255, 255, 0.12)",
       disk: "#ffffff",
       diskGuest: "#111827",

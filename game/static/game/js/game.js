@@ -70,7 +70,11 @@
   let rollCycleTimer = null;
   let rollCycleRole = null;
   let dragState = null; // { dieIndex, fromPiece, ghost, pointerId }
-  let boardDragStarted = false; // suppress the click after a board die-face drag
+  let pendingDieGrab = null; // { dieIndex, pointerId, startX, startY }
+  let pendingBoardGrab = null; // { dieIndex, piece, pointerId, startX, startY }
+  let pendingBoardTap = null; // { piece, pointerId, startX, startY }
+  let armedDieIndex = -1; // die picked up, waiting to be dropped on a piece
+  let pendingArmedTarget = -1; // piece waiting for the released die to free up
   let pendingFightRoll = false;
   let joustWinner = null; // role of winning fighter during joust animation
 
@@ -128,6 +132,15 @@
 
   function isPieceStaged(piece) {
     return dieOf(piece) !== -1;
+  }
+
+  // Piece the given die is currently assigned to, or -1 when it is free.
+  function stagedPieceForDie(dieIndex) {
+    if (!lastState || !Array.isArray(lastState.staged)) return -1;
+    for (let i = 0; i < lastState.staged.length; i++) {
+      if (lastState.staged[i][1] === dieIndex) return lastState.staged[i][0];
+    }
+    return -1;
   }
 
   function stagedDieMap(state) {
@@ -203,6 +216,7 @@
     selectableFlashTimer: { get: function () { return selectableFlashTimer; }, set: function (v) { selectableFlashTimer = v; } },
     rollCycleTimer: { get: function () { return rollCycleTimer; }, set: function (v) { rollCycleTimer = v; } },
     rollCycleRole: { get: function () { return rollCycleRole; }, set: function (v) { rollCycleRole = v; } },
+    armedDieIndex: { get: function () { return armedDieIndex; }, set: function (v) { armedDieIndex = v; } },
     pendingFightRoll: { get: function () { return pendingFightRoll; }, set: function (v) { pendingFightRoll = v; } },
     joustWinner: { get: function () { return joustWinner; }, set: function (v) { joustWinner = v; } },
     updating: { get: function () { return updating; }, set: function (v) { updating = v; } },
@@ -229,6 +243,7 @@
     isPieceStaged: isPieceStaged,
     pieceDiceOptions: pieceDiceOptions,
     stagedTrackFor: stagedTrackFor,
+    armedDieIsFree: armedDieIsFree,
   });
 
   const diceApi = Game.createDiceModule({
@@ -370,10 +385,15 @@
     }
     if (lastState.phase === "select") {
       if (lastState.turn === myRole) {
+        if (armedDieIndex >= 0) {
+          return (
+            "Die " + dieValue(armedDieIndex) + " picked up. Tap a piece to move it."
+          );
+        }
         if (lastState.no_legal_move) return "No legal move. Press Pass.";
         return lastState.can_confirm
           ? "Confirm when finished assigning dice."
-          : "Drag a die onto a piece to move.";
+          : "Tap a die, then tap a piece to move it.";
       }
       return "Opponent is choosing moves...";
     }
@@ -409,6 +429,7 @@
   }
 
   function updateStatus() {
+    syncArmedDie();
     statusEl.textContent = currentStatusText();
 
     const turnRole =
@@ -687,6 +708,16 @@
     const cell = eventToCanonicalCell(event);
     if (!isCell(cell)) return -1;
     const myDisks = roleDisks(lastState, myRole);
+    // A staged piece is drawn at the cell it will move to, so that cell
+    // resolves to the piece first; its old cell still resolves to it as well.
+    for (let i = 0; i < myDisks.length; i++) {
+      const track = stagedTrackFor(i, myRole);
+      if (!track || !Array.isArray(track.track) || track.track.length === 0) {
+        continue;
+      }
+      const dest = track.track[track.track.length - 1];
+      if (sameCell(dest, cell)) return i;
+    }
     for (let i = 0; i < myDisks.length; i++) {
       if (sameCell(myDisks[i], cell)) return i;
     }
@@ -710,19 +741,109 @@
     }, applyToken);
   }
 
-  function handleBoardClick(event) {
-    // A click that started a die-face drag is handled by the drag flow.
-    if (boardDragStarted) {
-      boardDragStarted = false;
+  // -- picking a die up and dropping it on a piece ------------------------
+  // A die can be picked up by tapping it, or by dropping a drag away from
+  // any piece. While a die is picked up it is highlighted in the tray and
+  // the next tap on one of the player's pieces assigns it to that piece.
+  function canPickUpDie() {
+    return (
+      !!lastState &&
+      lastState.status === "playing" &&
+      lastState.phase === "select" &&
+      lastState.turn === myRole
+    );
+  }
+
+  // True once the server confirms the picked-up die is not assigned to any
+  // piece; only then does the server preview describe it as free.
+  function armedDieIsFree() {
+    return armedDieIndex >= 0 && stagedPieceForDie(armedDieIndex) < 0;
+  }
+
+  function clearArmedDie() {
+    armedDieIndex = -1;
+    pendingArmedTarget = -1;
+    diceApi.setArmedDie(-1);
+  }
+
+  // Pick a die up. A die that still sits on a piece is released from it, so
+  // it can be dropped somewhere else.
+  function armDie(dieIndex) {
+    if (!canPickUpDie()) return;
+    if (dieIndex < 0 || dieValue(dieIndex) == null) return;
+    const fromPiece = stagedPieceForDie(dieIndex);
+    armedDieIndex = dieIndex;
+    pendingArmedTarget = -1;
+    if (fromPiece >= 0) {
+      send({ action: "unstage_move", piece: fromPiece });
+    }
+    diceApi.setArmedDie(dieIndex);
+    drawBoard();
+    updateStatus();
+  }
+
+  function disarmDie() {
+    clearArmedDie();
+    drawBoard();
+    updateStatus();
+  }
+
+  function toggleArmDie(dieIndex) {
+    if (armedDieIndex === dieIndex) {
+      disarmDie();
       return;
     }
-    if (!canSelectPieces()) {
+    armDie(dieIndex);
+  }
+
+  // Drop the picked-up die onto one of the player's pieces.
+  function assignArmedDie(piece) {
+    if (armedDieIndex < 0 || piece < 0) return;
+    if (!canSelectPieces()) return;
+    if (!armedDieIsFree()) {
+      // The die was just released from a piece; wait for the server to
+      // confirm before it can be assigned somewhere else.
+      pendingArmedTarget = piece;
       return;
     }
-    // Click a staged piece to send its die back to the tray.
-    const piece = pieceAtEvent(event);
+    const opt = pieceDiceOptions(piece)[armedDieIndex];
+    if (opt && opt.legal) {
+      send({ action: "stage_move", piece: piece, die_index: armedDieIndex });
+      clearArmedDie();
+      drawBoard();
+      updateStatus();
+    } else {
+      // The move is not allowed; keep the die picked up so another piece can
+      // be tried.
+      pendingArmedTarget = -1;
+      previewCollide(piece, armedDieIndex);
+    }
+  }
+
+  // Keep the picked-up die in sync with the server state.
+  function syncArmedDie() {
+    if (armedDieIndex >= 0 && !canPickUpDie()) {
+      clearArmedDie();
+      return;
+    }
+    if (pendingArmedTarget >= 0 && armedDieIndex >= 0 && armedDieIsFree()) {
+      assignArmedDie(pendingArmedTarget);
+    }
+  }
+
+  // A tap on the board either drops the picked-up die on a piece, puts it
+  // back in the tray, or picks up the die that already sits on a piece.
+  function handleBoardTap(piece) {
+    if (armedDieIndex >= 0) {
+      if (piece >= 0) {
+        assignArmedDie(piece);
+      } else {
+        disarmDie();
+      }
+      return;
+    }
     if (piece >= 0 && isPieceStaged(piece)) {
-      send({ action: "unstage_move", piece: piece });
+      armDie(dieOf(piece));
     }
   }
 
@@ -799,7 +920,24 @@
     send({ action: "resign" });
   });
 
-  // -- drag a tray die onto a piece to assign it ------------------------
+  // -- pick a die up and drop it on a piece ------------------------------
+  // A press is only a drag once the pointer travels far enough; a press
+  // without movement is a tap, which picks the die up instead.
+  const TAP_SLOP = 10;
+
+  function movedTooFar(grab, event) {
+    if (!grab) return true;
+    const dx = event.clientX - grab.startX;
+    const dy = event.clientY - grab.startY;
+    return Math.sqrt(dx * dx + dy * dy) > TAP_SLOP;
+  }
+
+  function clearPendingGrabs() {
+    pendingDieGrab = null;
+    pendingBoardGrab = null;
+    pendingBoardTap = null;
+  }
+
   function endDrag() {
     if (!dragState) return;
     if (dragState.ghost && dragState.ghost.parentNode) {
@@ -814,16 +952,13 @@
       const value = dieValue(dieIndex);
       if (value == null) return;
       event.preventDefault();
-      const el = diceEls[dieIndex];
-      // If this die is already staged, dragging it cancels that assignment.
-      const fromPiece = (function () {
-        const staged = Array.isArray(lastState.staged) ? lastState.staged : [];
-        for (let i = 0; i < staged.length; i++) {
-          if (staged[i][1] === dieIndex) return staged[i][0];
-        }
-        return -1;
-      })();
-      startDieDrag(dieIndex, fromPiece, el, event);
+      clearPendingGrabs();
+      pendingDieGrab = {
+        dieIndex: dieIndex,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+      };
     };
   }
 
@@ -848,18 +983,35 @@
     captureEl.setPointerCapture && captureEl.setPointerCapture(event.pointerId);
   }
 
-  // Click-and-hold a pending die face on the board to pick that die back up
-  // and reassign it, just like dragging the greyed-out tray die.
+  // Press-and-hold a pending die face on the board to pick that die back up
+  // and reassign it, just like dragging the greyed-out tray die. A tap on
+  // the same piece picks the die up without dragging it.
   function onBoardPointerDown(event) {
-    boardDragStarted = false;
+    clearPendingGrabs();
     if (!canSelectPieces()) return;
     const piece = pieceAtEvent(event);
-    if (piece < 0 || !isPieceStaged(piece)) return;
-    const dieIndex = dieOf(piece);
-    if (dieIndex < 0 || dieValue(dieIndex) == null) return;
-    event.preventDefault();
-    boardDragStarted = true;
-    startDieDrag(dieIndex, piece, canvas, event);
+    // With a die already picked up, the press assigns it instead of
+    // grabbing the die of the pressed piece.
+    if (armedDieIndex < 0 && piece >= 0 && isPieceStaged(piece)) {
+      const dieIndex = dieOf(piece);
+      if (dieIndex >= 0 && dieValue(dieIndex) != null) {
+        event.preventDefault();
+        pendingBoardGrab = {
+          dieIndex: dieIndex,
+          piece: piece,
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+        };
+        return;
+      }
+    }
+    pendingBoardTap = {
+      piece: piece,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+    };
   }
 
   function moveGhost(event) {
@@ -869,12 +1021,56 @@
   }
 
   function onPointerMove(event) {
-    if (!dragState) return;
-    moveGhost(event);
+    if (dragState) {
+      if (dragState.pointerId === event.pointerId) moveGhost(event);
+      return;
+    }
+    const grab = pendingDieGrab || pendingBoardGrab;
+    if (!grab || grab.pointerId !== event.pointerId) return;
+    if (!movedTooFar(grab, event)) return;
+    if (pendingDieGrab) {
+      const dieIndex = pendingDieGrab.dieIndex;
+      pendingDieGrab = null;
+      startDieDrag(dieIndex, stagedPieceForDie(dieIndex), diceEls[dieIndex], event);
+      return;
+    }
+    const boardGrab = pendingBoardGrab;
+    pendingBoardGrab = null;
+    startDieDrag(boardGrab.dieIndex, boardGrab.piece, canvas, event);
   }
 
   function onPointerUp(event) {
+    if (pendingDieGrab && pendingDieGrab.pointerId === event.pointerId) {
+      const grab = pendingDieGrab;
+      pendingDieGrab = null;
+      if (!movedTooFar(grab, event)) {
+        // A tap on a die picks it up, a second tap puts it back down.
+        toggleArmDie(grab.dieIndex);
+      }
+      return;
+    }
+
+    if (pendingBoardGrab && pendingBoardGrab.pointerId === event.pointerId) {
+      const grab = pendingBoardGrab;
+      pendingBoardGrab = null;
+      if (!movedTooFar(grab, event)) {
+        // A tap on a piece that carries a die picks that die up.
+        armDie(grab.dieIndex);
+      }
+      return;
+    }
+
+    if (pendingBoardTap && pendingBoardTap.pointerId === event.pointerId) {
+      const tap = pendingBoardTap;
+      pendingBoardTap = null;
+      if (!movedTooFar(tap, event)) {
+        handleBoardTap(pieceAtEvent(event));
+      }
+      return;
+    }
+
     if (!dragState) return;
+    if (dragState.pointerId !== event.pointerId) return;
     const drag = dragState;
     endDrag();
     if (!canSelectPieces()) {
@@ -884,13 +1080,20 @@
     }
     const piece = pieceAtEvent(event);
     if (piece < 0) {
-      // Dropped off the board: the die was already unstaged on pickup.
+      // Released away from any piece: keep the die in hand so it can be
+      // dropped on a piece with a tap.
+      armDie(drag.dieIndex);
       return;
     }
     const opt = pieceDiceOptions(piece)[drag.dieIndex];
     if (opt && opt.legal) {
       // Dropping onto a piece that already has a pending die replaces it.
       send({ action: "stage_move", piece: piece, die_index: drag.dieIndex });
+      if (armedDieIndex === drag.dieIndex) {
+        clearArmedDie();
+        drawBoard();
+        updateStatus();
+      }
     } else {
       previewCollide(piece, drag.dieIndex);
     }
@@ -900,6 +1103,7 @@
   // (e.g. when the browser takes over the gesture); make sure the dragged
   // ghost is always cleaned up.
   function onPointerCancel() {
+    clearPendingGrabs();
     if (!dragState) return;
     endDrag();
     drawBoard();
@@ -914,7 +1118,6 @@
   window.addEventListener("pointercancel", onPointerCancel);
 
   canvas.addEventListener("pointerdown", onBoardPointerDown);
-  canvas.addEventListener("click", handleBoardClick);
 
   // Re-render at the correct backing resolution when the display size or the
   // device pixel ratio changes (window resize, zoom, or moving between

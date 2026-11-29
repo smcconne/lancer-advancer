@@ -33,6 +33,7 @@
     const isPieceStaged = deps.isPieceStaged;
     const pieceDiceOptions = deps.pieceDiceOptions;
     const stagedTrackFor = deps.stagedTrackFor;
+    const armedDieIsFree = deps.armedDieIsFree;
 
     function resizeCanvasForDPR() {
       const dpr = window.devicePixelRatio || 1;
@@ -123,6 +124,78 @@
         (st.myRole === "host" || st.myRole === "guest") &&
         st.lastState.turn !== st.myRole
       );
+    }
+
+    // Index of the die the player has picked up, or -1 when none is armed.
+    function armedDieIndex() {
+      if (!Number.isInteger(st.armedDieIndex) || st.armedDieIndex < 0) {
+        return -1;
+      }
+      return st.armedDieIndex;
+    }
+
+    // Pieces the picked-up die may be dropped on are marked so the player
+    // can see where a tap will land.
+    function isArmedTarget(role, piece) {
+      if (role !== st.myRole) return false;
+      if (!canSelectPieces()) return false;
+      if (!armedDieIsFree()) return false;
+      const options = pieceDiceOptions(piece);
+      const opt = options && options[armedDieIndex()];
+      return !!(opt && opt.legal);
+    }
+
+    // The active player's pieces the picked-up die cannot reach. These get a
+    // solid orange border so the player can tell them apart from the pieces
+    // that still flash. Pieces the server did not preview are left alone:
+    // they are not known to be blocked.
+    function isArmedBlocked(role, piece) {
+      if (role !== st.myRole) return false;
+      if (!canSelectPieces()) return false;
+      if (!armedDieIsFree()) return false;
+      const options = pieceDiceOptions(piece);
+      if (!options || !options.length) return false;
+      const opt = options[armedDieIndex()];
+      if (!opt) return false;
+      return !opt.legal;
+    }
+
+    // Outline treatment for one piece. While no die is picked up the active
+    // player's pieces flash, as do the opponent's pieces while the opponent
+    // selects. Once a die is armed, the pieces that die can reach keep
+    // flashing and the active player's remaining pieces get a solid orange
+    // border instead. A piece that already carries a staged die keeps its
+    // solid blue selection ring either way: it has already moved.
+    function pieceOutlineFlags(role, piece) {
+      const selected = isPieceSelected(role, piece);
+      const opponentSelecting =
+        waitingForOpponentToSelectPiece() && role !== st.myRole;
+      const ownTurn = role === st.myRole && canSelectPieces();
+      const armedTarget = isArmedTarget(role, piece);
+      const armedBlocked = isArmedBlocked(role, piece);
+
+      let flashOutline = false;
+      let blocked = false;
+      if (ownTurn) {
+        if (!selected) {
+          // The piece carries no die yet, so the armed die decides its
+          // outline. A staged piece is left alone: its selection ring says
+          // it has already moved.
+          if (armedTarget) {
+            flashOutline = true;
+          } else if (armedBlocked) {
+            blocked = true;
+          } else {
+            flashOutline = true;
+          }
+        }
+      } else if (opponentSelecting && !selected) {
+        flashOutline = true;
+      }
+      return {
+        flashOutline: flashOutline,
+        blocked: blocked,
+      };
     }
 
     function arrowIdleOffset() {
@@ -563,6 +636,7 @@
       const selected = !!(opts && opts.selected);
       const movedLast = !!(opts && opts.movedLast);
       const flashOutline = !!(opts && opts.flashOutline);
+      const blocked = !!(opts && opts.blocked);
       const moving = !!(opts && opts.moving);
       const promoted = !!(opts && opts.promoted);
       const guestPiece = who === "guest";
@@ -614,11 +688,13 @@
         ? COLORS.youRing
         : flashOutline
           ? flashingSelectableStroke(guestPiece)
-          : selected
-            ? COLORS.youRing
-            : movedLast
+          : blocked
+            ? COLORS.selectedRing
+            : selected
               ? COLORS.youRing
-              : baseStroke;
+              : movedLast
+                ? COLORS.youRing
+                : baseStroke;
 
       ctx.beginPath();
       ctx.ellipse(cx, cy, radiusX, radius, 0, 0, Math.PI * 2);
@@ -720,18 +796,12 @@
             (Number.isInteger(st.lastState.first_moved_piece) &&
               st.lastState.first_moved_piece === piece)) &&
           !waitingForOpponentToSelectPiece();
-        const opponentSelecting =
-          waitingForOpponentToSelectPiece() &&
-          role !== st.myRole;
-        const flashOutline =
-          (opponentSelecting && !selected) ||
-          (role === st.myRole &&
-            canSelectPieces() &&
-            !isPieceStaged(piece));
+        const outline = pieceOutlineFlags(role, piece);
         drawDisk(drawPos, role, {
           selected: selected,
           movedLast: movedLast,
-          flashOutline: flashOutline,
+          flashOutline: outline.flashOutline,
+          blocked: outline.blocked,
           moving: moving,
           promoted: isPiecePromoted(role, piece),
         });
@@ -757,14 +827,7 @@
           (Number.isInteger(st.lastState.first_moved_piece) &&
             st.lastState.first_moved_piece === piece)) &&
         !waitingForOpponentToSelectPiece();
-      const opponentSelecting =
-        waitingForOpponentToSelectPiece() &&
-        role !== st.myRole;
-      const flashOutline =
-        (opponentSelecting && !selected) ||
-        (role === st.myRole &&
-          canSelectPieces() &&
-          !isPieceStaged(piece));
+      const outline = pieceOutlineFlags(role, piece);
 
       let drawPos = basePos;
       if (
@@ -782,7 +845,8 @@
       drawDisk(drawPos, role, {
         selected: selected,
         movedLast: movedLast,
-        flashOutline: flashOutline,
+        flashOutline: outline.flashOutline,
+        blocked: outline.blocked,
         moving: false,
         promoted: isPiecePromoted(role, piece),
       });
@@ -816,14 +880,7 @@
             (Number.isInteger(st.lastState.first_moved_piece) &&
               st.lastState.first_moved_piece === piece)) &&
           !waitingForOpponentToSelectPiece();
-        const opponentSelecting =
-          waitingForOpponentToSelectPiece() &&
-          role !== st.myRole;
-        const flashOutline =
-          (opponentSelecting && !selected) ||
-          (role === st.myRole &&
-            canSelectPieces() &&
-            !isPieceStaged(piece));
+        const outline = pieceOutlineFlags(role, piece);
 
         let promoted = isPiecePromoted(role, piece);
         if (
@@ -838,7 +895,8 @@
         drawDisk(drawPos, role, {
           selected: selected,
           movedLast: movedLast,
-          flashOutline: flashOutline,
+          flashOutline: outline.flashOutline,
+          blocked: outline.blocked,
           moving: true,
           promoted: promoted,
           flip: entry.flip,
@@ -1116,6 +1174,7 @@
       drawResolvedFightRollOverlays: drawResolvedFightRollOverlays,
       drawDisk: drawDisk,
       isPieceSelected: isPieceSelected,
+      isArmedTarget: isArmedTarget,
       isPiecePromoted: isPiecePromoted,
       drawRoleDisks: drawRoleDisks,
       drawSolidArrowPieceOnTop: drawSolidArrowPieceOnTop,
