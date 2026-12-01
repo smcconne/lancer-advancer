@@ -1,4 +1,5 @@
 """Geometry tests: loop shape, counter-clockwise order, perspective symmetry."""
+import itertools
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
@@ -324,4 +325,49 @@ class GameLogicTests(SimpleTestCase):
         new_indices, pushes = gl.apply_knockback(indices, loser_piece=3, landing_idx=9)
         self.assertEqual(new_indices, [7, 8, 10, 9])
         self.assertEqual(pushes, [(2, 9, 10)])
+
+    def test_fight_landing_index_wraps_into_the_loop(self):
+        # The outer row starts at index 7; the last column is the
+        # bottom-right corner, which is index 0 of the loop.
+        self.assertEqual(gl.fight_landing_index(0), 7)
+        self.assertEqual(gl.fight_landing_index(4), 11)
+        self.assertEqual(gl.fight_landing_index(5), 0)
+        for col in range(gl.COLS):
+            landing = gl.fight_landing_index(col)
+            self.assertTrue(0 <= landing < gl.LOOP_LEN)
+
+    def test_apply_knockback_into_the_last_column_pushes_the_occupant(self):
+        # Landing on index 0 (the bottom-right corner) pushes the occupant
+        # back to index 11.
+        indices = [0, 11, 5, 9]
+        new_indices, pushes = gl.apply_knockback(
+            indices, loser_piece=2, landing_idx=gl.fight_landing_index(5)
+        )
+        self.assertEqual(new_indices, [11, 10, 0, 9])
+        self.assertEqual(pushes, [(1, 11, 10), (0, 0, 11)])
+
+    def test_apply_knockback_never_breaks_a_legal_board(self):
+        # Every legal board and every landing column must survive a
+        # knockback: no exception, no index outside the loop, and never two
+        # pieces on the same cell.
+        for cells in itertools.combinations(range(gl.LOOP_LEN), 4):
+            for loser in range(4):
+                for col in range(gl.COLS):
+                    landing = gl.fight_landing_index(col)
+                    new_indices, _ = gl.apply_knockback(list(cells), loser, landing)
+                    self.assertTrue(
+                        all(0 <= idx < gl.LOOP_LEN for idx in new_indices),
+                        (cells, loser, col, new_indices),
+                    )
+                    self.assertEqual(
+                        len(set(new_indices)), 4, (cells, loser, col, new_indices)
+                    )
+
+    def test_apply_knockback_normalizes_legacy_out_of_range_indices(self):
+        # A board written before the landing index was normalised can still
+        # hold index 12, which is the same cell as index 0. It must not
+        # crash the next knockback.
+        new_indices, pushes = gl.apply_knockback([1, 2, 3, 12], 0, 12)
+        self.assertTrue(all(0 <= idx < gl.LOOP_LEN for idx in new_indices))
+        self.assertEqual(len(set(new_indices)), 4)
 

@@ -72,8 +72,8 @@ REGION="${FLY_REGION:-$(fly_toml_value primary_region)}"
 # -- preflight ------------------------------------------------------------
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-    info "Dry run: would deploy app '${APP}'${REGION:+ to region ${REGION}}"
-    info "Dry run: would run flyctl deploy --app ${APP}${REGION:+ --region ${REGION}} --wait-timeout 300"
+    info "Dry run: would deploy app '${APP}'${REGION:+ (primary region ${REGION})}"
+    info "Dry run: would run flyctl deploy --app ${APP} --wait-timeout 300"
     info "Dry run: would run manage.py check and manage.py test first"
     exit 0
 fi
@@ -95,10 +95,13 @@ info "App: ${APP}${REGION:+  Region: ${REGION}}"
 IMAGE_ROOT="$(grep -E '^[[:space:]]*WORKDIR[[:space:]]+' "${PROJECT_ROOT}/Dockerfile" \
     | head -n 1 | awk '{print $2}' || true)"
 if [[ -n "${IMAGE_ROOT}" ]]; then
-    while IFS= read -r stale; do
-        [[ -n "${stale}" ]] || continue
-        warn "fly.toml references '${stale}' but the image uses '${IMAGE_ROOT}'."
-    done < <(grep -oE "'/code[^']*'" "${FLY_TOML}" | tr -d "'" | sort -u)
+    STALE_PATHS="$(grep -oE "'/code[^']*'" "${FLY_TOML}" | tr -d "'" | sort -u || true)"
+    if [[ -n "${STALE_PATHS}" ]]; then
+        while IFS= read -r stale; do
+            [[ -n "${stale}" ]] || continue
+            warn "fly.toml references '${stale}' but the image uses '${IMAGE_ROOT}'."
+        done <<< "${STALE_PATHS}"
+    fi
 fi
 
 # DJANGO_SECRET_KEY is not in fly.toml, so without a secret the app would
@@ -151,9 +154,11 @@ fi
 # -- deploy ---------------------------------------------------------------
 
 info "Deploying"
+# fly.toml's primary_region already picks the region; --region is only passed
+# when FLY_REGION explicitly overrides it.
 DEPLOY_ARGS=(deploy --app "${APP}" --wait-timeout 300)
-if [[ -n "${REGION}" ]]; then
-    DEPLOY_ARGS+=(--region "${REGION}")
+if [[ -n "${FLY_REGION:-}" ]]; then
+    DEPLOY_ARGS+=(--region "${FLY_REGION}")
 fi
 "${FLY}" "${DEPLOY_ARGS[@]}" || fail "deploy failed"
 

@@ -134,63 +134,73 @@
       return st.armedDieIndex;
     }
 
-    // Pieces the picked-up die may be dropped on are marked so the player
-    // can see where a tap will land.
+    // The die a player holds in hand, or -1 when they hold none. The local
+    // player knows instantly; the opponent's die comes from the server,
+    // which tracks it so both players see the same outlines.
+    function armedDieForRole(role) {
+      if (role === st.myRole) return armedDieIndex();
+      if (!st.lastState || !st.lastState.armed_dice) return -1;
+      const die = st.lastState.armed_dice[role];
+      return Number.isInteger(die) && die >= 0 ? die : -1;
+    }
+
+    // True while ``role`` is the player assigning dice. Only then can that
+    // player's pieces carry an outline.
+    function roleIsSelecting(role) {
+      if (role === st.myRole) return canSelectPieces();
+      return role !== st.myRole && waitingForOpponentToSelectPiece();
+    }
+
+    // Pieces the held die may be dropped on are marked so the player can
+    // see where a tap will land.
     function isArmedTarget(role, piece) {
-      if (role !== st.myRole) return false;
-      if (!canSelectPieces()) return false;
-      if (!armedDieIsFree()) return false;
+      if (!roleIsSelecting(role)) return false;
+      const die = armedDieForRole(role);
+      if (die < 0) return false;
+      if (role === st.myRole && !armedDieIsFree()) return false;
       const options = pieceDiceOptions(piece);
-      const opt = options && options[armedDieIndex()];
+      const opt = options && options[die];
       return !!(opt && opt.legal);
     }
 
-    // The active player's pieces the picked-up die cannot reach. These get a
-    // solid orange border so the player can tell them apart from the pieces
-    // that still flash. Pieces the server did not preview are left alone:
-    // they are not known to be blocked.
+    // The pieces the held die cannot reach. These get a solid orange border
+    // so the player can tell them apart from the pieces that still flash.
+    // Pieces the server did not preview are left alone: they are not known
+    // to be blocked.
     function isArmedBlocked(role, piece) {
-      if (role !== st.myRole) return false;
-      if (!canSelectPieces()) return false;
-      if (!armedDieIsFree()) return false;
+      if (!roleIsSelecting(role)) return false;
+      const die = armedDieForRole(role);
+      if (die < 0) return false;
+      if (role === st.myRole && !armedDieIsFree()) return false;
       const options = pieceDiceOptions(piece);
       if (!options || !options.length) return false;
-      const opt = options[armedDieIndex()];
+      const opt = options[die];
       if (!opt) return false;
       return !opt.legal;
     }
 
-    // Outline treatment for one piece. While no die is picked up the active
-    // player's pieces flash, as do the opponent's pieces while the opponent
-    // selects. Once a die is armed, the pieces that die can reach keep
-    // flashing and the active player's remaining pieces get a solid orange
-    // border instead. A piece that already carries a staged die keeps its
-    // solid blue selection ring either way: it has already moved.
+    // Outline treatment for one piece. The outline states what the player
+    // whose turn it is can do right now, so only a die in hand produces one:
+    // the pieces that die can reach flash, the ones it cannot reach get a
+    // solid orange border. Without a die in hand nothing is interactable
+    // yet, so the remaining pieces carry no outline at all. A piece that
+    // already carries a staged die keeps its solid blue selection ring
+    // either way: it has already moved.
     function pieceOutlineFlags(role, piece) {
       const selected = isPieceSelected(role, piece);
-      const opponentSelecting =
-        waitingForOpponentToSelectPiece() && role !== st.myRole;
-      const ownTurn = role === st.myRole && canSelectPieces();
-      const armedTarget = isArmedTarget(role, piece);
-      const armedBlocked = isArmedBlocked(role, piece);
 
       let flashOutline = false;
       let blocked = false;
-      if (ownTurn) {
-        if (!selected) {
-          // The piece carries no die yet, so the armed die decides its
-          // outline. A staged piece is left alone: its selection ring says
-          // it has already moved.
-          if (armedTarget) {
-            flashOutline = true;
-          } else if (armedBlocked) {
-            blocked = true;
-          } else {
-            flashOutline = true;
-          }
+      if (!selected) {
+        // The piece carries no die yet, so the die in hand decides its
+        // outline. A staged piece is left alone: its selection ring says
+        // it has already moved. Without a die in hand the piece gets no
+        // outline: the die still has to be picked up first.
+        if (isArmedTarget(role, piece)) {
+          flashOutline = true;
+        } else if (isArmedBlocked(role, piece)) {
+          blocked = true;
         }
-      } else if (opponentSelecting && !selected) {
-        flashOutline = true;
       }
       return {
         flashOutline: flashOutline,
@@ -246,11 +256,27 @@
       return "rgb(" + r + ", " + g + ", " + b + ")";
     }
 
+    // True while something on the board animates on its own: a piece with
+    // the flashing outline, or the idle move arrow. Pieces only flash while
+    // their owner holds a die, so the board stays static while the player is
+    // still picking a die up.
+    function needsAnimationLoop() {
+      if (arrowIdleAnimating()) return true;
+      const role = selectingRole();
+      if (!role) return false;
+      if (armedDieForRole(role) < 0) return false;
+      const disks = roleDisks(st.lastState, role);
+      for (let piece = 0; piece < disks.length; piece++) {
+        if (isArmedTarget(role, piece)) return true;
+      }
+      return false;
+    }
+
     function syncSelectableFlashLoop() {
-      if (canSelectPieces() || waitingForOpponentToSelectPiece() || arrowIdleAnimating()) {
+      if (needsAnimationLoop()) {
         if (st.selectableFlashTimer !== null) return;
         st.selectableFlashTimer = setInterval(function () {
-          if (!canSelectPieces() && !waitingForOpponentToSelectPiece() && !arrowIdleAnimating()) {
+          if (!needsAnimationLoop()) {
             clearInterval(st.selectableFlashTimer);
             st.selectableFlashTimer = null;
             return;

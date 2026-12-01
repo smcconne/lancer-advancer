@@ -20,6 +20,12 @@ BUILD_ID = (
 # How often (seconds) each WebSocket pings the client with the current build id.
 HEARTBEAT_SECONDS = 15
 
+# How long (seconds) the player who has to act may take before the game is
+# awarded to their opponent. The clock restarts whenever the phase changes or
+# the expected actor changes (rolling, choosing a move, rolling a fight die).
+# Set it to 0 or less to disable the clock entirely.
+TURN_SECONDS = int(os.environ.get("DJANGO_TURN_SECONDS", "99"))
+
 
 def _env_bool(name: str, default: bool) -> bool:
     value = os.environ.get(name)

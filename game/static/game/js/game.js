@@ -77,6 +77,7 @@
   let pendingArmedTarget = -1; // piece waiting for the released die to free up
   let pendingFightRoll = false;
   let joustWinner = null; // role of winning fighter during joust animation
+  let clockTimer = null; // 1s ticker that refreshes the turn countdown
 
   // Canonical (server) coordinates -> this player's local view. The host sees
   // canonical coordinates directly; the guest sees the board rotated 180deg.
@@ -374,6 +375,48 @@
     }
     transientStatusText = "";
 
+    return baseStatusText() + turnClockSuffix();
+  }
+
+  // Seconds left on the server clock, or "" when no clock is running.
+  function turnClockSuffix() {
+    if (!lastState || lastState.status !== "playing") return "";
+    const deadline = lastState.turn_deadline;
+    if (typeof deadline !== "number" || !lastState.turn_deadline_role) {
+      return "";
+    }
+    const seconds = Math.max(0, Math.ceil(deadline - Date.now() / 1000));
+    return " (" + seconds + "s)";
+  }
+
+  // Keep the countdown fresh while a clock is running.
+  function syncTurnClock() {
+    const wanted =
+      !!lastState &&
+      lastState.status === "playing" &&
+      typeof lastState.turn_deadline === "number" &&
+      !!lastState.turn_deadline_role;
+    if (wanted && clockTimer === null) {
+      clockTimer = setInterval(function () {
+        if (
+          !lastState ||
+          lastState.status !== "playing" ||
+          typeof lastState.turn_deadline !== "number" ||
+          !lastState.turn_deadline_role
+        ) {
+          clearInterval(clockTimer);
+          clockTimer = null;
+          return;
+        }
+        updateStatus();
+      }, 1000);
+    } else if (!wanted && clockTimer !== null) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  }
+
+  function baseStatusText() {
     if (!lastState) {
       return "Connecting…";
     }
@@ -430,6 +473,7 @@
 
   function updateStatus() {
     syncArmedDie();
+    syncTurnClock();
     statusEl.textContent = currentStatusText();
 
     const turnRole =
@@ -761,6 +805,11 @@
   }
 
   function clearArmedDie() {
+    if (armedDieIndex >= 0) {
+      // The die is back in the tray: the opponent must stop showing
+      // outlines around the pieces it could reach.
+      send({ action: "arm_die", die_index: -1 });
+    }
     armedDieIndex = -1;
     pendingArmedTarget = -1;
     diceApi.setArmedDie(-1);
@@ -777,6 +826,9 @@
     if (fromPiece >= 0) {
       send({ action: "unstage_move", piece: fromPiece });
     }
+    // Tell the server which die is in hand so the opponent can draw the
+    // same outlines around the pieces this die can reach.
+    send({ action: "arm_die", die_index: dieIndex });
     diceApi.setArmedDie(dieIndex);
     drawBoard();
     updateStatus();

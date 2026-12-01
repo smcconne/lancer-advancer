@@ -8,14 +8,15 @@ Realtime fan-out uses the in-memory channel layer. Two groups exist:
                       game state and the game-over signal.
 
 The server is authoritative: clients only send intents (``roll_dice`` /
-``stage_move`` / ``unstage_move`` / ``confirm_moves`` / ``pass_turn`` /
-``fight_roll`` / ``resign``) and render whatever canonical state the server
-broadcasts back.
+``stage_move`` / ``unstage_move`` / ``arm_die`` / ``confirm_moves`` /
+``pass_turn`` / ``fight_roll`` / ``resign``) and render whatever canonical
+state the server broadcasts back.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from urllib.parse import parse_qs
 
 from channels.generic.websocket import AsyncWebsocketConsumer
@@ -24,7 +25,14 @@ from django.conf import settings
 from .store import normalize_room_id, store
 from .version import current_build_id
 
+logger = logging.getLogger(__name__)
+
 LOBBY_GROUP = "lobby"
+
+# How often (seconds) the turn clock is checked. The deadline itself lives
+# in the room, so this only controls how close to the deadline the game
+# ends.
+TURN_TIMER_TICK_SECONDS = 1.0
 
 
 async def _heartbeat(consumer):
@@ -48,6 +56,36 @@ async def _heartbeat(consumer):
         return
 
 
+async def _turn_timer(consumer):
+    """End the game when the player who had to act ran out of time.
+
+    The deadline lives in the room, so this only has to look it up. It runs
+    for every connected client, and the store settles the room exactly
+    once, so two clients watching the same room is harmless.
+    """
+    try:
+        while True:
+            await asyncio.sleep(TURN_TIMER_TICK_SECONDS)
+            room = store.check_turn_timeout(consumer.room_id)
+            if room is None:
+                continue
+            await consumer._broadcast_state()
+            await consumer.channel_layer.group_send(
+                consumer.group,
+                {
+                    "type": "game_over",
+                    "winner": room.winner,
+                    "reason": "timeout",
+                },
+            )
+            return
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("the turn timer failed in room %s", consumer.room_id)
+        return
+
+
 async def _send_server_info(consumer):
     await consumer.send(
         text_data=json.dumps(
@@ -65,6 +103,17 @@ def _stop_heartbeat(consumer):
     if task is not None:
         task.cancel()
         consumer._heartbeat_task = None
+
+
+def _start_turn_timer(consumer):
+    consumer._turn_timer_task = asyncio.ensure_future(_turn_timer(consumer))
+
+
+def _stop_turn_timer(consumer):
+    task = getattr(consumer, "_turn_timer_task", None)
+    if task is not None:
+        task.cancel()
+        consumer._turn_timer_task = None
 
 
 class LobbyConsumer(AsyncWebsocketConsumer):
@@ -131,6 +180,15 @@ class GameConsumer(AsyncWebsocketConsumer):
         self.role = result.role
         await self.channel_layer.group_add(self.group, self.channel_name)
         _start_heartbeat(self)
+        _start_turn_timer(self)
+
+        # A room whose fight was left unresolved (by an earlier server
+        # error) is healed here, so a reconnecting player never comes back
+        # to a fight that nobody is allowed to roll in.
+        healed = store.heal_room(self.room_id)
+        # A room whose clock ran out while nobody was watching is settled
+        # before the client hears about it.
+        expired = store.check_turn_timeout(self.room_id)
 
         # Private message so this client learns which side it is playing.
         await self.send(
@@ -146,12 +204,24 @@ class GameConsumer(AsyncWebsocketConsumer):
                 LOBBY_GROUP, {"type": "rooms_update"}
             )
             await self._broadcast_state()
+        elif healed or expired:
+            await self._broadcast_state()
+            if expired is not None:
+                await self.channel_layer.group_send(
+                    self.group,
+                    {
+                        "type": "game_over",
+                        "winner": expired.winner,
+                        "reason": "timeout",
+                    },
+                )
         else:
             # Host (or a reconnect): send the current state to this client only.
             await self._send_state_to_self()
 
     async def disconnect(self, code):
         _stop_heartbeat(self)
+        _stop_turn_timer(self)
         if not getattr(self, "role", None):
             return
         await self.channel_layer.group_discard(self.group, self.channel_name)
@@ -169,6 +239,22 @@ class GameConsumer(AsyncWebsocketConsumer):
             return
         action = data.get("action")
 
+        try:
+            await self._dispatch(action, data)
+        except Exception:
+            # An internal error must not take the socket down with it: the
+            # client would reconnect into the very same broken room and see a
+            # frozen game. Report it and resync the room instead.
+            logger.exception(
+                "room action %r failed in room %s", action, self.room_id
+            )
+            try:
+                await self._send_notice("Something went wrong. Please try again.")
+                await self._broadcast_state()
+            except Exception:
+                logger.exception("could not report the failure in room %s", self.room_id)
+
+    async def _dispatch(self, action, data):
         if action == "pong":
             # Client heartbeat reply; nothing to do.
             return
@@ -182,6 +268,11 @@ class GameConsumer(AsyncWebsocketConsumer):
                 await self._broadcast_state()
         elif action == "unstage_move":
             if store.unstage_move(self.room_id, self.role, data.get("piece")) is not None:
+                await self._broadcast_state()
+        elif action == "arm_die":
+            if store.arm_die(
+                self.room_id, self.role, data.get("die_index")
+            ) is not None:
                 await self._broadcast_state()
         elif action == "confirm_moves":
             room = store.confirm_moves(self.room_id, self.role)
@@ -264,4 +355,10 @@ class GameConsumer(AsyncWebsocketConsumer):
     async def _send_error(self, message):
         await self.send(
             text_data=json.dumps({"type": "error", "message": message})
+        )
+
+    async def _send_notice(self, message):
+        """Report a recoverable problem without ending the game."""
+        await self.send(
+            text_data=json.dumps({"type": "notice", "message": message})
         )

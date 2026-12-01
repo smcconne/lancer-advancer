@@ -5,7 +5,7 @@
 
 app = 'lancer-advancer'
 primary_region = 'iad'
-console_command = '/code/manage.py shell'
+console_command = '/app/manage.py shell'
 
 [build]
 
@@ -32,5 +32,5 @@ console_command = '/code/manage.py shell'
   memory = '256mb'
 
 [[statics]]
-  guest_path = '/code/static'
+  guest_path = '/app/staticfiles'
   url_prefix = '/static/'

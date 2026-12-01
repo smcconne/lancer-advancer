@@ -91,6 +91,17 @@ def canonical_position(role: str, idx: int) -> tuple[int, int]:
     return canonical_loop(role)[idx % LOOP_LEN]
 
 
+def normalize_index(idx: int) -> int:
+    """Canonical loop index in ``0..LOOP_LEN-1``.
+
+    The loop has 12 cells, so index 12 is the *same* cell as index 0. Every
+    stored index is kept canonical so that the index arithmetic in
+    :func:`apply_knockback` stays symmetric: ``advance(advance(i, -1), +1)``
+    only equals ``i`` when ``i`` is already in range.
+    """
+    return idx % LOOP_LEN
+
+
 def advance(idx: int, steps: int = 1) -> int:
     """Index after moving ``steps`` cells counter-clockwise around the loop."""
     return (idx + steps) % LOOP_LEN
@@ -342,7 +353,10 @@ def fight_landing_index(local_col: int) -> int:
     """Loop index for local outer row cell (3, local_col)."""
     if local_col < 0 or local_col >= COLS:
         raise ValueError("local_col out of range")
-    return 7 + local_col
+    # The last column is the bottom-right corner, which is loop index 0. The
+    # raw 7 + 5 == 12 would be the same cell with a non-canonical index,
+    # which breaks the index arithmetic in :func:`apply_knockback`.
+    return normalize_index(7 + local_col)
 
 
 def apply_knockback(
@@ -352,44 +366,53 @@ def apply_knockback(
 
     Returns ``(new_indices, pushes)`` where pushes are ``(piece, from_idx,
     to_idx)`` entries for displaced pieces.
+
+    All indices are canonical loop indices in ``0..LOOP_LEN-1``. The landing
+    index is normalised on the way in, so a caller may pass the raw
+    ``7 + column`` value even when that is 12.
     """
     if loser_piece < 0 or loser_piece >= len(indices):
         return (list(indices), [])
 
-    positions: dict[int, int] = {
-        idx: piece for piece, idx in enumerate(indices) if piece != loser_piece
-    }
+    landing_idx = normalize_index(landing_idx)
+    # Cell -> piece, for everyone except the loser.
+    occupants: dict[int, int] = {}
+    for piece, idx in enumerate(indices):
+        if piece == loser_piece:
+            continue
+        occupants[normalize_index(idx)] = piece
 
     def would_cross_center(start: int) -> bool:
         cur = start
-        seen = set()
-        while cur in positions and cur not in seen:
-            if cur == 7:
+        seen: set[int] = set()
+        while cur in occupants and cur not in seen:
+            if cur == PROMOTION_INDEX:
                 return True
             seen.add(cur)
             cur = advance(cur, -1)
         return False
 
     pushes: list[tuple[int, int, int]] = []
-    if landing_idx in positions:
+    if landing_idx in occupants:
         step = 1 if would_cross_center(landing_idx) else -1
-        empty = landing_idx
-        seen = set()
-        while empty in positions and empty not in seen:
-            seen.add(empty)
-            empty = advance(empty, step)
+        # The run of occupied cells that has to move, starting at the landing
+        # cell and following the push direction.
+        chain: list[int] = []
+        cell = landing_idx
+        while cell in occupants and cell not in chain:
+            chain.append(cell)
+            cell = advance(cell, step)
+        # Push the run one cell along, far end first, so every piece moves
+        # into the cell the piece in front of it just left. Popping from the
+        # chain (instead of indexing) keeps this safe by construction.
+        for src in reversed(chain):
+            dst = advance(src, step)
+            piece = occupants.pop(src)
+            occupants[dst] = piece
+            pushes.append((piece, src, dst))
 
-        cur = empty
-        while cur != landing_idx:
-            src = advance(cur, -step)
-            pushed_piece = positions[src]
-            positions[cur] = pushed_piece
-            del positions[src]
-            pushes.append((pushed_piece, src, cur))
-            cur = src
-
-    positions[landing_idx] = loser_piece
-    new_indices = list(indices)
-    for idx, piece in positions.items():
-        new_indices[piece] = idx
+    new_indices = [normalize_index(idx) for idx in indices]
+    for cell, piece in occupants.items():
+        new_indices[piece] = cell
+    new_indices[loser_piece] = landing_idx
     return new_indices, pushes

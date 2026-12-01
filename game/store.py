@@ -9,12 +9,17 @@ Rooms live only in memory and are intentionally lost on redeploy.
 """
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
 
+from django.conf import settings
+
 from . import game_logic as gl
+
+logger = logging.getLogger(__name__)
 
 # Room lifecycle states.
 WAITING = "waiting"  # host created the room, no opponent yet
@@ -26,9 +31,10 @@ PHASE_FIGHT = "fight"  # queued center-row fights are being resolved
 
 # Room ids are short codes players can read out loud or retype from a chat
 # message. The alphabet drops look-alike characters (I/1, O/0) so a mistyped
-# character is obvious, and the length keeps the guessing space large.
+# character is obvious, and the length keeps the guessing space large enough
+# that codes are not trivially enumerable.
 ROOM_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-ROOM_ID_LENGTH = 5
+ROOM_ID_LENGTH = 4
 
 
 def normalize_room_id(room_id: str) -> str:
@@ -62,6 +68,9 @@ class Room:
     )
     pending_dice: list[int] | None = None  # two values while choosing moves
     staged: dict[int, int] = field(default_factory=dict)  # piece -> die index
+    # Role -> index of the die that player holds in hand while assigning
+    # moves. Tracked server side so both players see the same outlines.
+    armed_dice: dict[str, int] = field(default_factory=dict)
     last_roll: int | None = None
     last_mover: str | None = None
     last_moved_piece: int | None = None
@@ -78,6 +87,11 @@ class Room:
     fight_result: dict | None = None
     previous_fight_result: dict | None = None
     winner: str | None = None  # gl.HOST or gl.GUEST once OVER
+    end_reason: str | None = None  # "promotion", "resign" or "timeout"
+    # Clock: the actor has to act before this deadline (epoch seconds) or
+    # the game is awarded to the opponent.
+    turn_deadline: float | None = None
+    turn_deadline_role: str | None = None  # who has to act before the deadline
     state_version: int = 0  # Monotonic version for client stale-state guards.
     created_at: float = field(default_factory=time.time)
 
@@ -139,6 +153,7 @@ class GameStore:
                 room.guest_token = token
                 room.status = PLAYING
                 room.turn = secrets.choice((gl.HOST, gl.GUEST))
+                self._arm_turn_deadline(room, room.turn)
                 room.state_version += 1
                 return AttachResult(room, gl.GUEST, just_started=True)
             # Room is full and the token matches neither player.
@@ -160,7 +175,63 @@ class GameStore:
                 return True
         return False
 
-    # -- moves -------------------------------------------------------------
+    # -- turns -------------------------------------------------------------
+    def _arm_turn_deadline(self, room: Room, role: str | None) -> None:
+        """(Re)start the clock for whoever has to act next.
+
+        The clock belongs to a phase, not to an action: it restarts when the
+        phase changes or when the expected actor changes, and it is left
+        alone by actions that change neither (staging a die, for example).
+        Passing ``None`` clears it, and so does a non-positive
+        ``settings.TURN_SECONDS``, which switches the clock off entirely.
+        """
+        if role is None or room.status != PLAYING or settings.TURN_SECONDS <= 0:
+            room.turn_deadline = None
+            room.turn_deadline_role = None
+            return
+        room.turn_deadline_role = role
+        room.turn_deadline = time.time() + settings.TURN_SECONDS
+
+    def check_turn_timeout(self, room_id: str) -> Room | None:
+        """End the game when the player who had to act ran out of time.
+
+        Returns the room when the game was ended, so the caller can tell
+        both players about it. Returns ``None`` while the clock is still
+        running.
+        """
+        with self._lock:
+            room = self._rooms.get(normalize_room_id(room_id))
+            if room is None or room.status != PLAYING:
+                return None
+            if room.turn_deadline is None or room.turn_deadline_role is None:
+                return None
+            if time.time() < room.turn_deadline:
+                return None
+
+            timed_out = room.turn_deadline_role
+            if timed_out not in (gl.HOST, gl.GUEST):
+                room.turn_deadline = None
+                room.turn_deadline_role = None
+                return None
+
+            room.status = OVER
+            room.winner = gl.GUEST if timed_out == gl.HOST else gl.HOST
+            room.end_reason = "timeout"
+            room.turn = None
+            room.phase = PHASE_ROLL
+            room.pending_dice = None
+            room.staged = {}
+            room.armed_dice = {}
+            room.fights = []
+            room.fight_attacker_dice = None
+            room.fight_defender_dice = None
+            room.fight_result = None
+            room.previous_fight_result = None
+            room.turn_deadline = None
+            room.turn_deadline_role = None
+            room.state_version += 1
+            return room
+
     def roll_dice(self, room_id: str, role: str) -> Room | None:
         """Roll two dice for ``role`` and enter the assignment phase.
 
@@ -179,6 +250,7 @@ class GameStore:
 
             room.pending_dice = gl.roll_dice()
             room.staged = {}
+            room.armed_dice = {}
             room.last_mover = role
             room.last_moved_piece = None
             room.last_move_from = None
@@ -196,6 +268,9 @@ class GameStore:
             room.fight_result = None
             room.previous_fight_result = None
             room.phase = PHASE_SELECT
+            # The same player still has to act, but the phase changed, so
+            # the clock restarts.
+            self._arm_turn_deadline(room, role)
             room.state_version += 1
             return room
 
@@ -229,6 +304,47 @@ class GameStore:
 
             staged_without_piece[piece] = die_index
             room.staged = staged_without_piece
+            # The die is on a piece now, so it is no longer in hand.
+            if room.armed_dice.get(role) == die_index:
+                del room.armed_dice[role]
+            room.state_version += 1
+            return room
+
+    def arm_die(self, room_id: str, role: str, die_index: int) -> Room | None:
+        """Record which die ``role`` holds in hand while assigning moves.
+
+        The held die decides the outlines both players see around that
+        player's pieces, so it is authoritative state rather than a purely
+        client-side detail. A negative index puts the die back down.
+        """
+        with self._lock:
+            room = self._rooms.get(normalize_room_id(room_id))
+            if (
+                room is None
+                or room.status != PLAYING
+                or room.turn != role
+                or room.phase != PHASE_SELECT
+                or not isinstance(room.pending_dice, list)
+                or not isinstance(die_index, int)
+            ):
+                return None
+
+            if die_index < 0:
+                # Putting the die back down.
+                if role not in room.armed_dice:
+                    return None
+                del room.armed_dice[role]
+                room.state_version += 1
+                return room
+
+            if die_index >= len(room.pending_dice):
+                return None
+            # A die that still sits on a piece is not in hand.
+            if die_index in room.staged.values():
+                return None
+            if room.armed_dice.get(role) == die_index:
+                return None
+            room.armed_dice[role] = die_index
             room.state_version += 1
             return room
 
@@ -339,17 +455,20 @@ class GameStore:
             room.last_path = last_path
             room.pending_dice = None
             room.staged = {}
+            room.armed_dice = {}
             room.no_legal_move = False
             room.fight_result = None
             room.previous_fight_result = None
             if projection["wins"]:
                 room.status = OVER
                 room.winner = role
+                room.end_reason = "promotion"
                 room.turn = None
                 room.phase = PHASE_ROLL
                 room.fights = []
                 room.fight_attacker_dice = None
                 room.fight_defender_dice = None
+                self._arm_turn_deadline(room, None)
             else:
                 fights = projection["fights"]
                 if fights:
@@ -365,12 +484,15 @@ class GameStore:
                     ]
                     room.fight_attacker_dice = None
                     room.fight_defender_dice = None
+                    # The attacker rolls the first fight die.
+                    self._arm_turn_deadline(room, role)
                 else:
                     room.phase = PHASE_ROLL
                     room.turn = opponent
                     room.fights = []
                     room.fight_attacker_dice = None
                     room.fight_defender_dice = None
+                    self._arm_turn_deadline(room, opponent)
             room.state_version += 1
             return room
 
@@ -442,17 +564,20 @@ class GameStore:
             room.first_path = []
             room.pending_dice = None
             room.staged = {}
+            room.armed_dice = {}
             room.fight_result = None
             room.previous_fight_result = None
             if projection["wins"]:
                 room.status = OVER
                 room.winner = role
+                room.end_reason = "promotion"
                 room.turn = None
                 room.phase = PHASE_ROLL
                 room.no_legal_move = False
                 room.fights = []
                 room.fight_attacker_dice = None
                 room.fight_defender_dice = None
+                self._arm_turn_deadline(room, None)
             else:
                 fights = projection["fights"]
                 if fights:
@@ -469,6 +594,8 @@ class GameStore:
                     ]
                     room.fight_attacker_dice = None
                     room.fight_defender_dice = None
+                    # The attacker rolls the first fight die.
+                    self._arm_turn_deadline(room, role)
                 else:
                     room.phase = PHASE_ROLL
                     room.turn = opponent
@@ -476,6 +603,7 @@ class GameStore:
                     room.fights = []
                     room.fight_attacker_dice = None
                     room.fight_defender_dice = None
+                    self._arm_turn_deadline(room, opponent)
             room.state_version += 1
             return room
 
@@ -500,10 +628,12 @@ class GameStore:
             attacker_piece = fight["attacker_piece"]
             defender_piece = fight["defender_piece"]
 
-            attacker_promoted_flags = self._promoted_for_role(room, attacker_role)
-            defender_promoted_flags = self._promoted_for_role(room, defender_role)
-            attacker_promoted = bool(attacker_promoted_flags[attacker_piece])
-            defender_promoted = bool(defender_promoted_flags[defender_piece])
+            attacker_promoted = bool(
+                self._promoted_for_role(room, attacker_role)[attacker_piece]
+            )
+            defender_promoted = bool(
+                self._promoted_for_role(room, defender_role)[defender_piece]
+            )
 
             if role == attacker_role:
                 if room.fight_attacker_dice is not None:
@@ -517,84 +647,163 @@ class GameStore:
                 return None
 
             if room.fight_attacker_dice is None or room.fight_defender_dice is None:
+                # The other side still has to roll, so the clock runs for
+                # them now.
+                waiting = (
+                    defender_role
+                    if room.fight_attacker_dice is not None
+                    else attacker_role
+                )
+                self._arm_turn_deadline(room, waiting)
                 room.state_version += 1
                 return room
 
-            attacker_value = gl.fight_value(room.fight_attacker_dice)
-            defender_value = gl.fight_value(room.fight_defender_dice)
-            attacker_wins = attacker_value >= defender_value
+            self._try_resolve_fight(room, fight)
+            room.state_version += 1
+            return room
 
-            winner_role = attacker_role if attacker_wins else defender_role
-            loser_role = defender_role if attacker_wins else attacker_role
-            winner_piece = attacker_piece if attacker_wins else defender_piece
-            loser_piece = defender_piece if attacker_wins else attacker_piece
+    def _try_resolve_fight(self, room: Room, fight: dict) -> bool:
+        """Resolve a fight, keeping the room playable if that fails.
 
-            demoted = False
-            if attacker_wins and (not attacker_promoted) and defender_promoted:
+        Both sides have spent their die by the time a fight is resolved, so
+        a failed resolution would leave nobody able to roll and the fight
+        would hang forever. The dice are put back instead, which lets both
+        sides roll again. Returns True when the fight was resolved.
+        """
+        try:
+            self._resolve_fight(room, fight)
+        except Exception:
+            logger.exception("could not resolve the fight in room %s", room.id)
+            room.fight_attacker_dice = None
+            room.fight_defender_dice = None
+            room.fight_result = None
+            room.previous_fight_result = None
+            return False
+        return True
+
+    def _resolve_fight(self, room: Room, fight: dict) -> None:
+        """Resolve the current fight and move the room on to the next step.
+
+        Raises on unexpected failures. The caller is responsible for making
+        sure the room stays playable when that happens.
+        """
+        attacker_role = fight["attacker_role"]
+        defender_role = fight["defender_role"]
+        attacker_piece = fight["attacker_piece"]
+        defender_piece = fight["defender_piece"]
+
+        attacker_dice = list(room.fight_attacker_dice or [])
+        defender_dice = list(room.fight_defender_dice or [])
+        attacker_value = gl.fight_value(attacker_dice)
+        defender_value = gl.fight_value(defender_dice)
+        attacker_wins = attacker_value >= defender_value
+
+        winner_role = attacker_role if attacker_wins else defender_role
+        loser_role = defender_role if attacker_wins else attacker_role
+        winner_piece = attacker_piece if attacker_wins else defender_piece
+        loser_piece = defender_piece if attacker_wins else attacker_piece
+
+        demoted = False
+        if attacker_wins:
+            attacker_promoted_flags = self._promoted_for_role(room, attacker_role)
+            defender_promoted_flags = self._promoted_for_role(room, defender_role)
+            if (
+                not attacker_promoted_flags[attacker_piece]
+                and defender_promoted_flags[defender_piece]
+            ):
                 defender_promoted_flags[defender_piece] = False
                 demoted = True
 
-            loser_indices = self._indices_for_role(room, loser_role)
-            loser_from_idx = loser_indices[loser_piece]
-            loser_r, loser_c = gl.canonical_position(loser_role, loser_from_idx)
-            _, loser_local_col = gl.to_local(loser_role, loser_r, loser_c)
-            landing_idx = gl.fight_landing_index(loser_local_col)
-            loser_to_r, loser_to_c = gl.canonical_position(loser_role, landing_idx)
+        loser_indices = list(self._indices_for_role(room, loser_role))
+        loser_from_idx = loser_indices[loser_piece]
+        loser_r, loser_c = gl.canonical_position(loser_role, loser_from_idx)
+        _, loser_local_col = gl.to_local(loser_role, loser_r, loser_c)
+        landing_idx = gl.fight_landing_index(loser_local_col)
+        loser_to_r, loser_to_c = gl.canonical_position(loser_role, landing_idx)
 
-            new_loser_indices, pushes = gl.apply_knockback(
-                loser_indices, loser_piece, landing_idx
+        new_loser_indices, pushes = gl.apply_knockback(
+            loser_indices, loser_piece, landing_idx
+        )
+
+        push_events = []
+        for pushed_piece, from_idx, to_idx in pushes:
+            from_r, from_c = gl.canonical_position(loser_role, from_idx)
+            to_r, to_c = gl.canonical_position(loser_role, to_idx)
+            push_events.append(
+                {
+                    "piece": pushed_piece,
+                    "from": [from_r, from_c],
+                    "to": [to_r, to_c],
+                }
             )
-            if loser_role == gl.HOST:
-                room.host_indices = new_loser_indices
-            else:
-                room.guest_indices = new_loser_indices
 
-            push_events = []
-            for pushed_piece, from_idx, to_idx in pushes:
-                from_r, from_c = gl.canonical_position(loser_role, from_idx)
-                to_r, to_c = gl.canonical_position(loser_role, to_idx)
-                push_events.append(
-                    {
-                        "piece": pushed_piece,
-                        "from": [from_r, from_c],
-                        "to": [to_r, to_c],
-                    }
-                )
+        # Everything above is computed before anything is committed, so a
+        # failure leaves the room untouched.
+        if loser_role == gl.HOST:
+            room.host_indices = new_loser_indices
+        else:
+            room.guest_indices = new_loser_indices
 
-            room.fight_result = {
-                "attacker": attacker_role,
-                "defender": defender_role,
-                "column": fight["column"],
-                "winner": winner_role,
-                "winner_piece": winner_piece,
-                "loser": loser_role,
-                "loser_piece": loser_piece,
-                "attacker_value": attacker_value,
-                "defender_value": defender_value,
-                "attacker_dice": list(room.fight_attacker_dice),
-                "defender_dice": list(room.fight_defender_dice),
-                "loser_from": [loser_r, loser_c],
-                "loser_to": [loser_to_r, loser_to_c],
-                "pushes": push_events,
-                "demoted": demoted,
-            }
+        room.fight_result = {
+            "attacker": attacker_role,
+            "defender": defender_role,
+            "column": fight["column"],
+            "winner": winner_role,
+            "winner_piece": winner_piece,
+            "loser": loser_role,
+            "loser_piece": loser_piece,
+            "attacker_value": attacker_value,
+            "defender_value": defender_value,
+            "attacker_dice": attacker_dice,
+            "defender_dice": defender_dice,
+            "loser_from": [loser_r, loser_c],
+            "loser_to": [loser_to_r, loser_to_c],
+            "pushes": push_events,
+            "demoted": demoted,
+        }
 
-            room.fights.pop(0)
-            if room.fights:
-                room.previous_fight_result = room.fight_result
-                room.phase = PHASE_FIGHT
-                room.turn = attacker_role
-                room.fight_attacker_dice = None
-                room.fight_defender_dice = None
-            else:
-                room.phase = PHASE_ROLL
-                room.turn = gl.GUEST if attacker_role == gl.HOST else gl.HOST
-                room.fights = []
-                room.fight_attacker_dice = None
-                room.fight_defender_dice = None
-            room.no_legal_move = False
+        room.fights.pop(0)
+        if room.fights:
+            room.previous_fight_result = room.fight_result
+            room.phase = PHASE_FIGHT
+            room.turn = attacker_role
+            room.fight_attacker_dice = None
+            room.fight_defender_dice = None
+            # The next attacker rolls the first die of the next fight.
+            self._arm_turn_deadline(room, attacker_role)
+        else:
+            room.phase = PHASE_ROLL
+            room.turn = gl.GUEST if attacker_role == gl.HOST else gl.HOST
+            room.fights = []
+            room.fight_attacker_dice = None
+            room.fight_defender_dice = None
+            self._arm_turn_deadline(room, room.turn)
+        room.no_legal_move = False
+
+    def heal_room(self, room_id: str) -> bool:
+        """Unstick a room whose fight can no longer be resolved.
+
+        A fight that has both dice rolled but no result can never be
+        resolved by the players: neither side is allowed to roll again, so
+        the fight would hang forever. Resolving it here keeps the room
+        playable. Returns True when the room was changed.
+        """
+        with self._lock:
+            room = self._rooms.get(normalize_room_id(room_id))
+            if room is None:
+                return False
+            if not (
+                room.status == PLAYING
+                and room.phase == PHASE_FIGHT
+                and room.fights
+                and room.fight_attacker_dice is not None
+                and room.fight_defender_dice is not None
+                and room.fight_result is None
+            ):
+                return False
+            self._try_resolve_fight(room, room.fights[0])
             room.state_version += 1
-            return room
+            return True
 
     def resign(self, room_id: str, role: str) -> Room | None:
         """End the game; the opponent of ``role`` wins."""
@@ -604,6 +813,7 @@ class GameStore:
                 return None
             room.status = OVER
             room.winner = gl.GUEST if role == gl.HOST else gl.HOST
+            room.end_reason = "resign"
             room.turn = None
             room.phase = PHASE_ROLL
             room.pending_dice = None
@@ -617,6 +827,7 @@ class GameStore:
             room.fight_defender_dice = None
             room.fight_result = None
             room.previous_fight_result = None
+            self._arm_turn_deadline(room, None)
             room.state_version += 1
             return room
 
@@ -782,8 +993,19 @@ class GameStore:
             "turn": room.turn,
             "phase": room.phase,
             "winner": room.winner,
+            "end_reason": room.end_reason,
+            # The clock: the actor has to act before this deadline (epoch
+            # seconds) or the game goes to their opponent.
+            "turn_deadline": room.turn_deadline,
+            "turn_deadline_role": room.turn_deadline_role,
             "dice": dice,
             "staged": staged,
+            # Which die each player holds in hand, if any. The passive player
+            # needs it to draw the same outlines the mover sees.
+            "armed_dice": {
+                gl.HOST: room.armed_dice.get(gl.HOST),
+                gl.GUEST: room.armed_dice.get(gl.GUEST),
+            },
             "can_confirm": can_confirm,
             "can_pass": can_pass,
             "last_mover": room.last_mover,

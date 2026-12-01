@@ -179,6 +179,16 @@
       }
       const staged = Array.isArray(st.lastState.staged) ? st.lastState.staged : [];
       const stagedDice = staged.map(function (s) { return s[1]; });
+      // The die in hand belongs to the player whose turn it is. The local
+      // player knows it instantly; the opponent's die comes from the server.
+      const turnRole = st.lastState.turn;
+      const armed = st.lastState.armed_dice || {};
+      let armedIndex = -1;
+      if (turnRole === st.myRole) {
+        armedIndex = st.armedDieIndex;
+      } else if (armed[turnRole] != null) {
+        armedIndex = armed[turnRole];
+      }
       for (let i = 0; i < diceEls.length; i++) {
         const el = diceEls[i];
         renderDie(el, dice[i], st.lastState.turn);
@@ -186,7 +196,7 @@
         el.classList.toggle("die--staged", assigned);
         const mine = st.lastState.turn === st.myRole && !st.inputLocked;
         el.classList.toggle("die--draggable", mine);
-        el.classList.toggle("die--armed", i === st.armedDieIndex);
+        el.classList.toggle("die--armed", i === armedIndex);
         el.dataset.dieIndex = String(i);
       }
     }

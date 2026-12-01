@@ -7,6 +7,8 @@ route messages between the two players.
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+import time
+
 from channels.routing import URLRouter
 from channels.testing import WebsocketCommunicator
 
@@ -140,6 +142,71 @@ class GameConsumerTests(IsolatedAsyncioTestCase):
             for idx in expected_indices
         ]
         self.assertEqual(state["disks"][mover], expected_disks)
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_arm_die_tells_the_opponent_which_die_is_in_hand(self):
+        room, host, guest, playing = await self._start_game()
+        mover = playing["turn"]
+        comm = host if mover == "host" else guest
+        idle = guest if mover == "host" else host
+        idle_role = "guest" if mover == "host" else "host"
+
+        with patch("game.game_logic.roll_dice", return_value=[4, 2]):
+            await comm.send_json_to({"action": "roll_dice"})
+            rolled = await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        # Nothing is in hand yet.
+        self.assertIsNone(rolled["armed_dice"][mover])
+        self.assertIsNone(rolled["armed_dice"][idle_role])
+
+        # Picking a die up tells the other player which die is in hand.
+        await comm.send_json_to({"action": "arm_die", "die_index": 0})
+        state = await recv_until(idle, "state")
+        await recv_until(comm, "state")
+        self.assertEqual(state["armed_dice"][mover], 0)
+        self.assertIsNone(state["armed_dice"][idle_role])
+
+        # The player who is not on turn cannot arm a die.
+        await idle.send_json_to({"action": "arm_die", "die_index": 1})
+        self.assertTrue(await idle.receive_nothing(timeout=0.3))
+
+        # An unknown die index is rejected.
+        await comm.send_json_to({"action": "arm_die", "die_index": 7})
+        self.assertTrue(await comm.receive_nothing(timeout=0.3))
+
+        # Putting the die back down clears it again.
+        await comm.send_json_to({"action": "arm_die", "die_index": -1})
+        state = await recv_until(idle, "state")
+        await recv_until(comm, "state")
+        self.assertIsNone(state["armed_dice"][mover])
+
+        # A die that still sits on a piece is not in hand.
+        await comm.send_json_to({"action": "stage_move", "piece": 2, "die_index": 1})
+        state = await recv_until(idle, "state")
+        await recv_until(comm, "state")
+        self.assertEqual(state["staged"], [[2, 1]])
+        self.assertIsNone(store.arm_die(room.id, mover, 1))
+
+        # Picking that die back up releases it first, so the arm is accepted.
+        await comm.send_json_to({"action": "unstage_move", "piece": 2})
+        state = await recv_until(idle, "state")
+        await recv_until(comm, "state")
+        self.assertEqual(state["staged"], [])
+        await comm.send_json_to({"action": "arm_die", "die_index": 1})
+        state = await recv_until(idle, "state")
+        await recv_until(comm, "state")
+        self.assertEqual(state["armed_dice"][mover], 1)
+
+        # Staging the die in hand puts it back on a piece, so it is no longer
+        # in hand.
+        await comm.send_json_to({"action": "stage_move", "piece": 3, "die_index": 1})
+        state = await recv_until(idle, "state")
+        await recv_until(comm, "state")
+        self.assertEqual(state["staged"], [[3, 1]])
+        self.assertIsNone(state["armed_dice"][mover])
 
         await host.disconnect()
         await guest.disconnect()
@@ -692,6 +759,244 @@ class GameConsumerTests(IsolatedAsyncioTestCase):
         await recv_until(guest, "state")
         self.assertEqual(confirmed["phase"], "roll")
         self.assertEqual(confirmed["imminent_fights"], [])
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_fight_in_the_corner_column_resolves_and_pushes_the_occupant(self):
+        # Regression: the last column of the outer row is loop index 0, but
+        # the landing index used to be computed as 7 + 5 == 12. Index 12 is
+        # the same cell as index 0, so the occupant was never pushed and the
+        # loser was stacked on top of it. The next knockback for that player
+        # then raised a KeyError, which killed the socket with both fight
+        # dice already spent and left the room stuck in the fight phase with
+        # nobody able to roll.
+        room, host, guest, playing = await self._start_game()
+        mover = playing["turn"]
+        comm = host if mover == "host" else guest
+        defender = guest if mover == "host" else host
+        defender_role = "guest" if mover == "host" else "host"
+
+        state = store.get(room.id)
+        # The attacker is one step before the cell across the centre line.
+        mover_setup = [5, 3, 8, 9]
+        # The defender sits across, and another piece already occupies the
+        # corner cell the loser is knocked back to.
+        defender_setup = [1, 0, 8, 9]
+        if mover == "host":
+            state.host_indices = mover_setup[:]
+            state.guest_indices = defender_setup[:]
+        else:
+            state.guest_indices = mover_setup[:]
+            state.host_indices = defender_setup[:]
+
+        with patch("game.game_logic.roll_dice", return_value=[1, 2]):
+            await comm.send_json_to({"action": "roll_dice"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+            await comm.send_json_to({"action": "stage_move", "piece": 0, "die_index": 0})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+            await comm.send_json_to({"action": "stage_move", "piece": 1, "die_index": 1})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+            await comm.send_json_to({"action": "confirm_moves"})
+            fight_state = await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        self.assertEqual(fight_state["phase"], "fight")
+        expected_column = gl.canonical_position(mover, gl.advance(5, 1))[1]
+        self.assertEqual(fight_state["fight"]["column"], expected_column)
+
+        # The attacker wins, so the defender is knocked back.
+        with patch("game.game_logic.roll_die", side_effect=[6, 2]):
+            await comm.send_json_to({"action": "fight_roll"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+            await defender.send_json_to({"action": "fight_roll"})
+            final_state = await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        self.assertEqual(final_state["phase"], "roll")
+        self.assertEqual(final_state["turn"], defender_role)
+        self.assertIsNone(final_state["fight"])
+        self.assertIsNotNone(final_state["fight_result"])
+
+        # The loser ends up on the corner cell of its own outer row, and the
+        # piece that was already there is pushed aside instead of being
+        # stacked on.
+        disks = final_state["disks"][defender_role]
+        self.assertEqual(len({tuple(d) for d in disks}), 4)
+        self.assertIn(list(gl.canonical_position(defender_role, 0)), disks)
+        self.assertIn(list(gl.canonical_position(defender_role, 11)), disks)
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_reconnect_heals_a_fight_that_cannot_be_resolved(self):
+        # A fight with both dice spent but no result can never be resolved
+        # by the players, because neither side is allowed to roll again. The
+        # server heals the room as soon as a player reconnects.
+        room, host, guest, playing = await self._start_game()
+
+        state = store.get(room.id)
+        state.host_indices = [6, 3, 8, 9]
+        state.guest_indices = [1, 0, 8, 9]
+        state.phase = "fight"
+        state.turn = "host"
+        state.fights = [
+            {
+                "attacker_role": "host",
+                "defender_role": "guest",
+                "attacker_piece": 0,
+                "defender_piece": 0,
+                "column": 0,
+            }
+        ]
+        # Both sides have spent their die, but the fight was never resolved.
+        state.fight_attacker_dice = [6]
+        state.fight_defender_dice = [2]
+        state.fight_result = None
+
+        await host.disconnect()
+        await guest.disconnect()
+
+        healed = await self._connect(room.id, "host-token")
+        await recv_until(healed, "welcome")
+        state_msg = await recv_until(healed, "state")
+        self.assertEqual(state_msg["phase"], "roll")
+        self.assertEqual(state_msg["turn"], "guest")
+        self.assertIsNotNone(state_msg["fight_result"])
+
+        await healed.disconnect()
+
+    async def test_internal_error_does_not_kill_the_socket(self):
+        # An unexpected failure while handling an action must not take the
+        # socket down: the client would reconnect into the very same broken
+        # room and the game would look frozen.
+        _, host, guest, playing = await self._start_game()
+        comm = host if playing["turn"] == "host" else guest
+
+        with patch.object(store, "fight_roll", side_effect=RuntimeError("boom")):
+            await comm.send_json_to({"action": "fight_roll"})
+            notice = await recv_until(comm, "notice")
+        self.assertIn("went wrong", notice["message"])
+
+        # The connection is still alive and the room still works.
+        await comm.send_json_to({"action": "resign"})
+        over = await recv_until(comm, "game_over")
+        self.assertEqual(over["reason"], "resign")
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_the_clock_is_armed_for_the_player_on_turn(self):
+        room, host, guest, playing = await self._start_game()
+        mover = playing["turn"]
+        comm = host if mover == "host" else guest
+
+        state = store.get(room.id)
+        self.assertEqual(state.turn_deadline_role, mover)
+        self.assertIsNotNone(state.turn_deadline)
+
+        # The clock belongs to the phase, not to the individual actions:
+        # staging a die does not buy the player more time.
+        deadline = state.turn_deadline
+        with patch("game.game_logic.roll_dice", return_value=[4, 2]):
+            await comm.send_json_to({"action": "roll_dice"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+        rolled = store.get(room.id)
+        self.assertEqual(rolled.turn_deadline_role, mover)
+        # Rolling restarts the clock for the new phase.
+        self.assertGreater(rolled.turn_deadline, deadline)
+
+        deadline = rolled.turn_deadline
+        await comm.send_json_to({"action": "stage_move", "piece": 0, "die_index": 0})
+        await recv_until(host, "state")
+        await recv_until(guest, "state")
+        self.assertEqual(store.get(room.id).turn_deadline, deadline)
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_the_clock_ends_the_game_for_a_player_who_is_too_slow(self):
+        room, host, guest, playing = await self._start_game()
+        mover = playing["turn"]
+        idle_role = "guest" if mover == "host" else "host"
+
+        state = store.get(room.id)
+        state.turn_deadline = time.time() - 1
+        state.turn_deadline_role = mover
+
+        # The turn timer settles the room and tells both players.
+        over = await recv_until(host, "game_over", timeout=5)
+        idle_over = await recv_until(guest, "game_over", timeout=5)
+
+        self.assertEqual(over["reason"], "timeout")
+        self.assertEqual(over["winner"], idle_role)
+        self.assertEqual(idle_over["winner"], idle_role)
+
+        room_state = store.get(room.id)
+        self.assertEqual(room_state.status, "over")
+        self.assertEqual(room_state.winner, idle_role)
+        self.assertEqual(room_state.end_reason, "timeout")
+        self.assertIsNone(room_state.turn_deadline)
+        self.assertIsNone(room_state.turn_deadline_role)
+
+        await host.disconnect()
+        await guest.disconnect()
+
+    async def test_the_clock_follows_the_side_that_has_to_roll_the_fight_die(self):
+        room, host, guest, playing = await self._start_game()
+        mover = playing["turn"]
+        comm = host if mover == "host" else guest
+        defender = guest if mover == "host" else host
+        defender_role = "guest" if mover == "host" else "host"
+
+        state = store.get(room.id)
+        mover_setup = [11, 3, 7, 9]
+        defender_setup = [6, 8, 9, 10]
+        if mover == "host":
+            state.host_indices = mover_setup[:]
+            state.guest_indices = defender_setup[:]
+        else:
+            state.guest_indices = mover_setup[:]
+            state.host_indices = defender_setup[:]
+
+        with patch("game.game_logic.roll_dice", return_value=[2, 1]):
+            await comm.send_json_to({"action": "roll_dice"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+            await comm.send_json_to({"action": "stage_move", "piece": 0, "die_index": 0})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+            await comm.send_json_to({"action": "stage_move", "piece": 1, "die_index": 1})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+            await comm.send_json_to({"action": "confirm_moves"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        # The attacker rolls the first fight die.
+        self.assertEqual(store.get(room.id).turn_deadline_role, mover)
+
+        with patch("game.game_logic.roll_die", side_effect=[6, 2]):
+            await comm.send_json_to({"action": "fight_roll"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+            # Now the defender is the one who has to roll.
+            self.assertEqual(store.get(room.id).turn_deadline_role, defender_role)
+
+            await defender.send_json_to({"action": "fight_roll"})
+            await recv_until(host, "state")
+            await recv_until(guest, "state")
+
+        # The fight is over, so the clock belongs to the next player.
+        self.assertEqual(store.get(room.id).turn_deadline_role, defender_role)
 
         await host.disconnect()
         await guest.disconnect()

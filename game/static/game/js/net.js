@@ -575,6 +575,13 @@
       const applyToken = ++st.stateApplyToken;
       const previousState = st.lastState;
 
+      if (data.status === "over" && data.winner) {
+        // The clock can run out while a client is reconnecting, so the
+        // game_over message may never arrive: an over state ends the game
+        // on its own.
+        showGameOver(data.winner, data.end_reason || "resign");
+      }
+
       clearSelection();
       st.arrowIdleEpoch = null;
 
@@ -852,51 +859,17 @@
           handleState(data);
           break;
         case "game_over":
-          st.terminal = true;
-          st.pendingFightRoll = false;
-          clearSelection();
-          st.inputLocked = false;
-          st.hopPos = null;
-          st.hopPosList = null;
-          hide3dDice();
-          turnBtn.disabled = true;
-          passBtn.disabled = true;
-          resignBtn.disabled = true;
-          if (data.reason === "promotion") {
-            if (data.winner === st.myRole) {
-              showOverlay(
-                "You Win",
-                "You promoted all four pieces.",
-                overlayIconUrl("victory"),
-                "Victory"
-              );
-            } else {
-              showOverlay(
-                "You Lose",
-                "Your opponent promoted all four pieces.",
-                overlayIconUrl("defeat"),
-                "Defeat"
-              );
-            }
-          } else if (data.winner === st.myRole) {
-            showOverlay(
-              "You Win",
-              "Your opponent resigned.",
-              overlayIconUrl("victory"),
-              "Victory"
-            );
-          } else {
-            showOverlay(
-              "You Lose",
-              "You resigned the game.",
-              overlayIconUrl("defeat"),
-              "Defeat"
-            );
-          }
+          showGameOver(data.winner, data.reason);
           break;
         case "error":
           st.terminal = true;
           showOverlay("Unavailable", messageForError(data.message));
+          break;
+        case "notice":
+          // A recoverable server-side problem. Unlike "error" this does not
+          // end the game: the room stays playable and the player can carry
+          // on.
+          setTransientStatus(data.message || "Something went wrong.", 2500);
           break;
       }
     }
@@ -905,6 +878,73 @@
       if (code === "room not found") return "This room no longer exists.";
       if (code === "room full") return "This room already has two players.";
       return "Could not join this room.";
+    }
+
+    // Show the final result. Called from the "game_over" message and from a
+    // state that already says the game is over (the clock can run out while
+    // a client is reconnecting, so the message may never arrive).
+    function showGameOver(winner, reason) {
+      if (st.terminal) {
+        return;
+      }
+      st.terminal = true;
+      st.pendingFightRoll = false;
+      clearSelection();
+      st.inputLocked = false;
+      st.hopPos = null;
+      st.hopPosList = null;
+      hide3dDice();
+      turnBtn.disabled = true;
+      passBtn.disabled = true;
+      resignBtn.disabled = true;
+
+      if (reason === "promotion") {
+        if (winner === st.myRole) {
+          showOverlay(
+            "You Win",
+            "You promoted all four pieces.",
+            overlayIconUrl("victory"),
+            "Victory"
+          );
+        } else {
+          showOverlay(
+            "You Lose",
+            "Your opponent promoted all four pieces.",
+            overlayIconUrl("defeat"),
+            "Defeat"
+          );
+        }
+      } else if (reason === "timeout") {
+        if (winner === st.myRole) {
+          showOverlay(
+            "You Win",
+            "Your opponent ran out of time.",
+            overlayIconUrl("victory"),
+            "Victory"
+          );
+        } else {
+          showOverlay(
+            "You Lose",
+            "You ran out of time.",
+            overlayIconUrl("defeat"),
+            "Defeat"
+          );
+        }
+      } else if (winner === st.myRole) {
+        showOverlay(
+          "You Win",
+          "Your opponent resigned.",
+          overlayIconUrl("victory"),
+          "Victory"
+        );
+      } else {
+        showOverlay(
+          "You Lose",
+          "You resigned the game.",
+          overlayIconUrl("defeat"),
+          "Defeat"
+        );
+      }
     }
 
     function checkBuild(buildId) {
